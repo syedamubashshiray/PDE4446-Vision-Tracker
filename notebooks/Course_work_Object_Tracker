@@ -1,0 +1,689 @@
+import argparse
+import glob
+import math
+import sys
+import time
+import cv2
+import numpy as np
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    serial = None
+    list_ports = None
+
+MIN_MOVE_CONF = 0.65
+KP_PAN = 0.45
+KP_TILT = 0.45
+KV_PAN = 0.12
+KV_TILT = 0.12
+MAX_VEL = 0.45
+DEADBAND = 0.06
+SMOOTH_ALPHA = 0.25
+
+
+class CenterKalman2D:
+    """Kalman filter tracking target offset [dx, dy, vx, vy] relative to frame center."""
+
+    def __init__(self, process_noise=14.0, meas_noise=35.0):
+        self.q = process_noise
+        self.r = meas_noise
+        self.x = np.zeros((4, 1), dtype=np.float32)
+        self.p = np.eye(4, dtype=np.float32) * 200.0
+        self.initialized = False
+
+    def reset_to_center(self):
+        self.x[:] = 0.0
+        self.p = np.eye(4, dtype=np.float32) * 200.0
+        self.initialized = True
+
+    def hold_still(self):
+        self.x[2, 0] = 0.0
+        self.x[3, 0] = 0.0
+
+    def predict(self, dt):
+        dt = max(float(dt), 1e-3)
+        if not self.initialized:
+            self.reset_to_center()
+        f = np.array(
+            [[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 1, 0], [0, 0, 0, 1]],
+            dtype=np.float32,
+        )
+        q_mat = np.eye(4, dtype=np.float32) * (self.q * dt)
+        self.x = f @ self.x
+        self.p = f @ self.p @ f.T + q_mat
+        return (
+            float(self.x[0, 0]),
+            float(self.x[1, 0]),
+            float(self.x[2, 0]),
+            float(self.x[3, 0]),
+        )
+
+    def update_from_center(self, cx, cy, w, h):
+        if not self.initialized:
+            self.reset_to_center()
+        dx = float(cx) - (w * 0.5)
+        dy = float(cy) - (h * 0.5)
+        z = np.array([[dx], [dy]], dtype=np.float32)
+        h_mat = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32)
+        r_mat = np.eye(2, dtype=np.float32) * self.r
+        y = z - (h_mat @ self.x)
+        s = h_mat @ self.p @ h_mat.T + r_mat
+        k = self.p @ h_mat.T @ np.linalg.inv(s)
+        self.x = self.x + (k @ y)
+        self.p = (np.eye(4, dtype=np.float32) - k @ h_mat) @ self.p
+        return (
+            float(self.x[0, 0]),
+            float(self.x[1, 0]),
+            float(self.x[2, 0]),
+            float(self.x[3, 0]),
+        )
+
+
+class RigSerialController:
+    """Sends '<pan> <tilt>\\n' at 115200 baud and reads 2-byte 'OK' reply."""
+
+    def __init__(self, port, baud=115200, timeout=0.05, refresh_s=0.03):
+        self.port = port
+        self.baud = baud
+        self.timeout = timeout
+        self.refresh_s = refresh_s
+        self.ser = None
+        self.status = "DRY-RUN (No Serial)"
+        self.last_ack = False
+        self.last_send_t = 0.0
+        self.last_pan = None
+        self.last_tilt = None
+
+        if serial is None:
+            self.status = "PY-SERIAL MISSING"
+            return
+
+        if not port:
+            avail = list_available_ports()
+            self.status = f"NO PORT FOUND (Avail: {', '.join(avail) if avail else 'none'})"
+            return
+
+        try:
+            self.ser = serial.Serial(
+                port=port,
+                baudrate=baud,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=timeout,
+                xonxoff=False,
+                rtscts=False,
+                dsrdtr=False,
+            )
+            time.sleep(2.0)
+            self.ser.reset_input_buffer()
+            self.status = f"CONNECTED: {port} @ {baud}"
+        except Exception as exc:
+            self.ser = None
+            avail = list_available_ports()
+            avail_str = f" | Avail: {', '.join(avail)}" if avail else ""
+            self.status = f"PORT OPEN FAIL ({port}: {exc}){avail_str}"
+
+    def send(self, pan, tilt, force=False):
+        pan_c = round(max(-1.0, min(1.0, float(pan))), 3)
+        tilt_c = round(max(-1.0, min(1.0, float(tilt))), 3)
+        now = time.monotonic()
+
+        moved = (
+            self.last_pan is None
+            or self.last_tilt is None
+            or abs(pan_c - self.last_pan) >= 0.004
+            or abs(tilt_c - self.last_tilt) >= 0.004
+        )
+        if not force and not moved and (now - self.last_send_t) < self.refresh_s:
+            return pan_c, tilt_c, self.last_ack
+
+        line = f"{pan_c:.3f} {tilt_c:.3f}\n".encode("ascii")
+        if self.ser is not None and self.ser.is_open:
+            try:
+                self.ser.reset_input_buffer()
+                self.ser.write(line)
+                self.ser.flush()
+                reply = self.ser.read(2)
+                self.last_ack = reply == b"OK"
+                self.last_send_t = now
+                self.last_pan = pan_c
+                self.last_tilt = tilt_c
+            except Exception as exc:
+                self.last_ack = False
+                self.status = f"SERIAL I/O ERR ({exc})"
+        else:
+            self.last_ack = False
+            self.last_send_t = now
+            self.last_pan = pan_c
+            self.last_tilt = tilt_c
+
+        return pan_c, tilt_c, self.last_ack
+
+    def close(self):
+        if self.ser is not None and self.ser.is_open:
+            try:
+                self.ser.write(b"0.000 0.000\n")
+                self.ser.flush()
+                time.sleep(0.05)
+                self.ser.close()
+            except Exception:
+                pass
+
+
+def _try_open_camera_index(idx):
+    for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
+        cap = cv2.VideoCapture(idx, backend)
+        if cap.isOpened():
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                return cap
+        cap.release()
+    return None
+
+
+def open_connected_camera(camera_arg):
+    """Opens external camera (indices 1..6) first unless --camera is explicitly passed."""
+    if camera_arg is not None:
+        cap = _try_open_camera_index(camera_arg)
+        return cap, camera_arg
+
+    for idx in range(1, 7):
+        cap = _try_open_camera_index(idx)
+        if cap is not None:
+            return cap, idx
+
+    cap = _try_open_camera_index(0)
+    if cap is not None:
+        return cap, 0
+
+    return None, None
+
+
+def list_available_ports():
+    ports = []
+    if list_ports is not None:
+        try:
+            for p in list_ports.comports():
+                if p.device and p.device not in ports:
+                    ports.append(p.device)
+        except Exception:
+            pass
+    for pat in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyS*", "/dev/cu.usb*"):
+        for dev in sorted(glob.glob(pat)):
+            if dev not in ports:
+                ports.append(dev)
+    return ports
+
+
+def find_serial_port(explicit_port):
+    if explicit_port:
+        return explicit_port
+    ports = list_available_ports()
+    for dev in ports:
+        low = dev.lower()
+        if any(k in low for k in ("usb", "acm", "cu.usb")):
+            return dev
+    for dev in ports:
+        if "com" in dev.lower():
+            return dev
+    return None
+
+
+def get_skin_mask(hsv):
+    m1 = cv2.inRange(hsv, np.array([0, 25, 50]), np.array([15, 145, 220]))
+    m2 = cv2.inRange(hsv, np.array([168, 25, 50]), np.array([180, 145, 220]))
+    return cv2.dilate(cv2.bitwise_or(m1, m2), np.ones((5, 5), np.uint8), iterations=1)
+
+
+def detect_ball(hsv, low, high, skin_mask):
+    mask = cv2.inRange(hsv, low, high)
+    kernel = np.ones((7, 7), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best = None
+    best_score = 0.0
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < 300:
+            continue
+        peri = cv2.arcLength(c, True)
+        if peri <= 0:
+            continue
+        circ = (4.0 * math.pi * area) / (peri * peri)
+        hull_area = cv2.contourArea(cv2.convexHull(c))
+        solidity = (area / hull_area) if hull_area > 0 else 0.0
+        (cx_c, cy_c), radius = cv2.minEnclosingCircle(c)
+        x, y, w, h = cv2.boundingRect(c)
+        aspect = w / float(h) if h else 0.0
+
+        if circ < 0.40 or solidity < 0.68 or not (0.55 <= aspect <= 1.65) or radius < 10:
+            continue
+
+        roi_skin = skin_mask[y : y + h, x : x + w]
+        skin_ratio = (cv2.countNonZero(roi_skin) / float(w * h)) if (w * h) > 0 else 0.0
+        skin_factor = 0.35 if skin_ratio > 0.75 else 1.0
+
+        conf = min(1.0, 0.65 * min(1.0, circ / 0.78) + 0.35 * solidity) * skin_factor
+        score = area * conf
+        if score > best_score:
+            best_score = score
+            best = ("Ball", float(cx_c), float(cy_c), float(radius), area, conf, (x, y, w, h), c)
+    return best, mask
+
+
+def _is_dark_patch(cnt):
+    """Checks if a dark contour looks like a football pentagon/hexagon patch."""
+    area = cv2.contourArea(cnt)
+    if area < 12:
+        return False
+    peri = cv2.arcLength(cnt, True)
+    if peri <= 0:
+        return False
+    circ = (4.0 * math.pi * area) / (peri * peri)
+    if circ < 0.15:
+        return False
+    hull_area = cv2.contourArea(cv2.convexHull(cnt))
+    solidity = (area / hull_area) if hull_area > 0 else 0.0
+    if solidity < 0.45:
+        return False
+    approx = cv2.approxPolyDP(cnt, 0.04 * peri, True)
+    return 3 <= len(approx) <= 14
+
+
+def detect_football_bright_lab(bgr, hsv, dark_v_max, min_conf, clahe):
+    """
+    Bright-lab football detector using CLAHE + adaptive local dark-patch segmentation
+    and circular grouping around dark hexagonal/pentagonal patches.
+    """
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    eq_gray = clahe.apply(gray)
+    blur_gray = cv2.GaussianBlur(eq_gray, (7, 7), 0)
+
+    # Local adaptive threshold isolates dark patches even on bright/uneven lab backgrounds
+    adapt_dark = cv2.adaptiveThreshold(
+        blur_gray,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        25,
+        8,
+    )
+    _, thresh_dark = cv2.threshold(blur_gray, min(230, max(40, dark_v_max)), 255, cv2.THRESH_BINARY_INV)
+    dark_hsv = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, dark_v_max]))
+
+    dark_mask = cv2.bitwise_and(adapt_dark, cv2.bitwise_or(thresh_dark, dark_hsv))
+    dark_clean = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+    dark_clean = cv2.morphologyEx(dark_clean, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=1)
+
+    cnts, _ = cv2.findContours(dark_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    patches = []
+    for c in cnts:
+        if not _is_dark_patch(c):
+            continue
+        m = cv2.moments(c)
+        if m["m00"] <= 0:
+            continue
+        px = float(m["m10"] / m["m00"])
+        py = float(m["m01"] / m["m00"])
+        _, pr = cv2.minEnclosingCircle(c)
+        patches.append((px, py, max(float(pr), 5.0), c))
+
+    if not patches:
+        return None, dark_clean
+
+    n = len(patches)
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            dist = math.hypot(patches[i][0] - patches[j][0], patches[i][1] - patches[j][1])
+            max_span = max(patches[i][2], patches[j][2]) * 8.5 + 55.0
+            if dist <= max_span:
+                union(i, j)
+
+    groups = {}
+    for idx in range(n):
+        groups.setdefault(find(idx), []).append(patches[idx])
+
+    h_img, w_img = gray.shape[:2]
+    best = None
+    best_score = 0.0
+    vis_mask = np.zeros_like(dark_clean)
+
+    for grp in groups.values():
+        pts = np.vstack([p[3].reshape(-1, 2) for p in grp]).astype(np.float32)
+        (cx_c, cy_c), radius = cv2.minEnclosingCircle(pts)
+        radius = max(float(radius) * 1.45, 22.0)
+
+        circle_area = math.pi * (radius ** 2)
+        if circle_area < 450.0:
+            continue
+
+        x1 = max(0, int(round(cx_c - radius)))
+        y1 = max(0, int(round(cy_c - radius)))
+        x2 = min(w_img, int(round(cx_c + radius)))
+        y2 = min(h_img, int(round(cy_c + radius)))
+        bw = max(1, x2 - x1)
+        bh = max(1, y2 - y1)
+
+        circle_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+        cv2.circle(circle_mask, (int(round(cx_c)), int(round(cy_c))), int(round(radius)), 255, -1)
+
+        dark_in_circle = cv2.bitwise_and(dark_clean, circle_mask)
+        dark_ratio = cv2.countNonZero(dark_in_circle) / circle_area
+        patch_count = len(grp)
+
+        # Require at least 2 dark patches (or 1 solid patch + strong local dark coverage)
+        if patch_count < 2 and dark_ratio < 0.08:
+            continue
+
+        patch_score = min(1.0, patch_count / 2.0)
+        dark_score = min(1.0, dark_ratio / 0.14)
+        size_score = min(1.0, circle_area / 1800.0)
+
+        conf = min(
+            1.0,
+            0.50 * patch_score
+            + 0.30 * dark_score
+            + 0.20 * size_score,
+        )
+        if conf < min_conf:
+            continue
+
+        score = circle_area * conf
+        if score > best_score:
+            best_score = score
+            circle_cnt = cv2.ellipse2Poly(
+                (int(round(cx_c)), int(round(cy_c))),
+                (int(round(radius)), int(round(radius))),
+                0,
+                0,
+                360,
+                15,
+            ).reshape(-1, 1, 2)
+            best = (
+                "Football",
+                float(cx_c),
+                float(cy_c),
+                float(radius),
+                circle_area,
+                conf,
+                (x1, y1, bw, bh),
+                circle_cnt,
+            )
+            vis_mask = dark_in_circle
+
+    return best, (vis_mask if best is not None else dark_clean)
+
+
+def draw_hsv_mask_window(win, ball_mask, fb_mask):
+    gray_mask = np.zeros_like(ball_mask, dtype=np.uint8)
+    gray_mask[fb_mask > 0] = 140
+    gray_mask[ball_mask > 0] = 255
+
+    h, w = gray_mask.shape[:2]
+    small_w = 320
+    small_h = max(120, int(h * (small_w / float(w))))
+    resized = cv2.resize(gray_mask, (small_w, small_h), interpolation=cv2.INTER_NEAREST)
+    cv2.putText(resized, "Mask (Grayscale)", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, 255, 1)
+    cv2.imshow(win, resized)
+
+
+def draw_tuner(win, vals):
+    panel = np.zeros((190, 440, 3), dtype=np.uint8)
+    panel[:] = (28, 28, 28)
+    lines = [
+        "HSV & BRIGHT-LAB THRESHOLDS",
+        f"Ball HSV Low : [{vals['h_lo']}, {vals['s_lo']}, {vals['v_lo']}]",
+        f"Ball HSV High: [{vals['h_hi']}, 255, 255]",
+        f"FB Patch Thresh: {vals['dv_max']} | Min Conf: {vals['conf']:.2f}",
+        f"Move Min Conf: {MIN_MOVE_CONF:.2f} (>65%)",
+    ]
+    for i, text in enumerate(lines):
+        color = (0, 255, 255) if i == 0 else (240, 240, 240)
+        cv2.putText(panel, text, (14, 30 + i * 32), cv2.FONT_HERSHEY_SIMPLEX, 0.56, color, 1)
+    cv2.imshow(win, panel)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--camera", type=int, default=None)
+    parser.add_argument("--port", type=str, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--mode", type=int, choices=[1, 2, 3], default=1)
+    parser.add_argument("--invert-pan", action="store_true", default=True)
+    parser.add_argument("--invert-tilt", action="store_true", default=True)
+    args, _ = parser.parse_known_args()
+
+    port = None if args.dry_run else find_serial_port(args.port)
+    rig = RigSerialController(port=port, baud=115200)
+
+    cap, cam_idx = open_connected_camera(args.camera)
+    if cap is None:
+        print("Error: Could not open any camera.")
+        rig.close()
+        return 1
+
+    modes = {1: "1: BOTH", 2: "2: BALL", 3: "3: FOOTBALL"}
+    buttons = []
+    mode = args.mode if args.mode in modes else 1
+    invert_pan = args.invert_pan
+    invert_tilt = args.invert_tilt
+
+    def on_mouse(event, x, y, flags, param):
+        nonlocal mode
+        if event == cv2.EVENT_LBUTTONDOWN:
+            for x1, y1, x2, y2, m_id in buttons:
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    mode = m_id
+
+    win = "Pan-Tilt Object Tracker"
+    tuner = "Threshold Tuner"
+    mask_win = "HSV Mask"
+
+    cv2.namedWindow(win)
+    cv2.setWindowProperty(win, cv2.WND_PROP_TOPMOST, 1)
+    cv2.setMouseCallback(win, on_mouse)
+
+    cv2.namedWindow(tuner)
+    noop = lambda _: None
+    cv2.createTrackbar("Ball H Low", tuner, 10, 179, noop)
+    cv2.createTrackbar("Ball H High", tuner, 38, 179, noop)
+    cv2.createTrackbar("Ball S Low", tuner, 75, 255, noop)
+    cv2.createTrackbar("Ball V Low", tuner, 75, 255, noop)
+    cv2.createTrackbar("FB Dark Thresh", tuner, 145, 230, noop)
+    cv2.createTrackbar("FB MinConf %", tuner, 65, 95, noop)
+
+    cv2.namedWindow(mask_win, cv2.WINDOW_AUTOSIZE)
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+
+    kf = CenterKalman2D(process_noise=14.0, meas_noise=35.0)
+    kf.reset_to_center()
+
+    pan = 0.0
+    tilt = 0.0
+    last_err_x = 0.0
+    last_err_y = 0.0
+    prev_t = time.monotonic()
+
+    rig.send(0.0, 0.0, force=True)
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+
+            now = time.monotonic()
+            dt = min(max(now - prev_t, 1e-3), 0.1)
+            prev_t = now
+            fps = 1.0 / dt
+
+            vals = {
+                "h_lo": cv2.getTrackbarPos("Ball H Low", tuner),
+                "h_hi": cv2.getTrackbarPos("Ball H High", tuner),
+                "s_lo": cv2.getTrackbarPos("Ball S Low", tuner),
+                "v_lo": cv2.getTrackbarPos("Ball V Low", tuner),
+                "dv_max": cv2.getTrackbarPos("FB Dark Thresh", tuner),
+                "conf": cv2.getTrackbarPos("FB MinConf %", tuner) / 100.0,
+            }
+            draw_tuner(tuner, vals)
+
+            h, w, _ = frame.shape
+            hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (11, 11), 0), cv2.COLOR_BGR2HSV)
+            skin_mask = get_skin_mask(hsv)
+            empty_mask = np.zeros((h, w), dtype=np.uint8)
+
+            ball, ball_mask = (
+                detect_ball(
+                    hsv,
+                    np.array([vals["h_lo"], vals["s_lo"], vals["v_lo"]]),
+                    np.array([vals["h_hi"], 255, 255]),
+                    skin_mask,
+                )
+                if mode in (1, 2)
+                else (None, empty_mask)
+            )
+            fb, fb_mask = (
+                detect_football_bright_lab(frame, hsv, vals["dv_max"], vals["conf"], clahe)
+                if mode in (1, 3)
+                else (None, empty_mask)
+            )
+
+            draw_hsv_mask_window(mask_win, ball_mask, fb_mask)
+
+            target = (
+                ball
+                if mode == 2
+                else (fb if mode == 3 else (ball if (ball and fb and ball[4] >= fb[4]) else (ball or fb)))
+            )
+
+            confident_target = target if (target is not None and target[5] > MIN_MOVE_CONF) else None
+
+            cx_mid, cy_mid = w * 0.5, h * 0.5
+            track_pt = None
+            kf_vel_pt = None
+
+            if confident_target is not None:
+                kf.predict(dt)
+                dx_f, dy_f, vx_f, vy_f = kf.update_from_center(confident_target[1], confident_target[2], w, h)
+                track_pt = (cx_mid + dx_f, cy_mid + dy_f)
+                kf_vel_pt = (track_pt[0] + vx_f * 0.15, track_pt[1] + vy_f * 0.15)
+
+                err_x = dx_f / cx_mid
+                err_y = -dy_f / cy_mid
+                if abs(err_x) < DEADBAND:
+                    err_x = 0.0
+                if abs(err_y) < DEADBAND:
+                    err_y = 0.0
+
+                vx_norm = vx_f / cx_mid
+                vy_norm = -vy_f / cy_mid
+
+                last_err_x = err_x
+                last_err_y = err_y
+
+                vel_pan = max(-MAX_VEL, min(MAX_VEL, KP_PAN * err_x + KV_PAN * vx_norm))
+                vel_tilt = max(-MAX_VEL, min(MAX_VEL, KP_TILT * err_y + KV_TILT * vy_norm))
+                if invert_pan:
+                    vel_pan = -vel_pan
+                if invert_tilt:
+                    vel_tilt = -vel_tilt
+
+                target_pan = max(-1.0, min(1.0, pan + vel_pan * dt))
+                target_tilt = max(-1.0, min(1.0, tilt + vel_tilt * dt))
+
+                pan = pan + SMOOTH_ALPHA * (target_pan - pan)
+                tilt = tilt + SMOOTH_ALPHA * (target_tilt - tilt)
+            else:
+                kf.hold_still()
+
+            pan, tilt, ack = rig.send(pan, tilt)
+
+            cv2.drawMarker(frame, (int(cx_mid), int(cy_mid)), (255, 255, 0), cv2.MARKER_CROSS, 18, 2)
+
+            for det, color in [(ball, (0, 215, 255)), (fb, (0, 255, 0))]:
+                if det is None:
+                    continue
+                label, cx, cy, radius, _, conf, (x, y, bw, bh), cnt = det
+                cv2.drawContours(frame, [cnt], -1, color, 2)
+                cv2.circle(frame, (int(round(cx)), int(round(cy))), int(round(radius)), color, 2)
+                cv2.putText(frame, f"{label} {conf:.2f}", (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+            if track_pt is not None:
+                cv2.line(frame, (int(cx_mid), int(cy_mid)), (int(track_pt[0]), int(track_pt[1])), (255, 0, 255), 2)
+                cv2.circle(frame, (int(track_pt[0]), int(track_pt[1])), 6, (255, 0, 255), -1)
+                if kf_vel_pt is not None:
+                    cv2.arrowedLine(
+                        frame,
+                        (int(track_pt[0]), int(track_pt[1])),
+                        (int(kf_vel_pt[0]), int(kf_vel_pt[1])),
+                        (0, 255, 255),
+                        2,
+                        tipLength=0.35,
+                    )
+
+            buttons.clear()
+            for idx, (m_id, m_lbl) in enumerate(modes.items()):
+                x1 = 10 + idx * 140
+                y1 = 10
+                x2 = x1 + 130
+                y2 = 42
+                buttons.append((x1, y1, x2, y2, m_id))
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (40, 160, 40) if mode == m_id else (55, 55, 55), -1)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (220, 220, 220), 1)
+                cv2.putText(frame, m_lbl, (x1 + 8, y1 + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+            b_str = f"{ball[5]:.2f}" if ball else "--"
+            f_str = f"{fb[5]:.2f}" if fb else "--"
+            state_str = "KF-TRACK (>65%)" if confident_target is not None else "IDLE (HOLD)"
+            inv_str = f"InvP:{int(invert_pan)} InvT:{int(invert_tilt)}"
+            hud = [
+                f"Cam[{cam_idx}] | Mode: {modes[mode]} | {state_str} | {inv_str} | Ball: {b_str} | FB: {f_str}",
+                f"KF ErrX:{last_err_x:+.2f} ErrY:{last_err_y:+.2f} | Pan:{pan:+.3f} Tilt:{tilt:+.3f} | {'OK' if ack else 'NO-ACK'} | FPS:{fps:.1f}",
+                "Keys: [1][2][3] Mode | [I] Inv Pan | [K] Inv Tilt | [C] Center | [Q] Quit",
+            ]
+            for i, line in enumerate(hud):
+                cv2.putText(frame, line, (12, h - 62 + i * 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1)
+
+            cv2.imshow(win, frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            elif key in (ord("1"), ord("2"), ord("3")):
+                mode = int(chr(key))
+                kf.reset_to_center()
+            elif key == ord("i"):
+                invert_pan = not invert_pan
+            elif key == ord("k"):
+                invert_tilt = not invert_tilt
+            elif key == ord("c"):
+                pan = tilt = 0.0
+                last_err_x = last_err_y = 0.0
+                kf.reset_to_center()
+                rig.send(0.0, 0.0, force=True)
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        rig.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
