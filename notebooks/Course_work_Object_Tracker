@@ -1,7 +1,6 @@
-import argparse
-import glob
 import math
-import sys
+import os
+import threading
 import time
 import cv2
 import numpy as np
@@ -13,39 +12,69 @@ except ImportError:
     serial = None
     list_ports = None
 
-MIN_MOVE_CONF = 0.65
-KP_PAN = 0.45
-KP_TILT = 0.45
-KV_PAN = 0.12
-KV_TILT = 0.12
-MAX_VEL = 0.45
-DEADBAND = 0.06
-SMOOTH_ALPHA = 0.25
+# ================= Quick Settings =================
+CAMERA_INDEX = None      # None = auto-detect external (1..6) then 0
+SERIAL_PORT = None       # None = auto-detect, or e.g. "COM3"
+DRY_RUN = False          # Set True when testing without serial board connected
+START_MODE = 3           # 1 = Ping Pong Ball, 2 = Soccer Ball, 3 = Sticky Note
+RECORD_VIDEO = True
+VIDEO_OUT_DIR = r"C:\Users\user\PDE4446-Vision-Tracker"
+RAW_VIDEO_NAME = "rig_raw.mp4"
+MASK_VIDEO_NAME = "rig_hsv_mask.mp4"
+HUD_VIDEO_NAME = "rig_tracking.mp4"
+VIDEO_FPS = 20.0
+# Direction convention (what the rig does when the target is right / up of centre):
+#   pan  command = -(+err_x) when INVERT_PAN  is True   (left/right already matched your rig)
+#   tilt command = +(+err_y) when INVERT_TILT is False  (target above centre -> positive tilt command)
+# The tilt error is "up = positive", so INVERT_TILT = False makes the rig follow the target vertically.
+# If your tilt servo is mounted the other way round, press [K] at runtime (or set this to True).
+INVERT_PAN = True
+INVERT_TILT = False
 
-# Ping pong ball: the real ball is a vivid, saturated yellow (about H 20-30, S 130-250,
-# V 190-255). Skin sits at H 0-16 with lower saturation, so the defaults are STRICT
-# (H >= 18, S >= 110, V >= 140); these are only the starting values of the "Ball ..." trackbars.
-BALL_H_LOW = 18
-BALL_H_HIGH = 38
-BALL_S_LOW = 110
-BALL_V_LOW = 140
-BALL_MIN_CONF = 60   # % - detections below this are not counted / drawn at all
+# ================= Smooth motion =================
+MIN_MOVE_CONF = 0.40
+SOCCER_MIN_DET_CONF = 0.35
+KP_PAN = 0.42            # position error -> desired velocity
+KP_TILT = 0.42
+KV_PAN = 0.08            # image-plane target velocity -> damping (reduces overshoot)
+KV_TILT = 0.08
+MAX_VEL = 0.35           # rig units / s
+MAX_ACCEL = 1.00         # rig units / s^2 (hard slew limit on velocity)
+VEL_TAU = 0.10           # s, low-pass time constant on the velocity command (frame-rate independent)
+DEADBAND = 0.04
+DET_SMOOTH_ALPHA = 0.55  # per-frame smoothing of the detected centre, referenced to 30 FPS
+ACQUIRE_RAMP_S = 0.30    # s, control gain ramps in after a fresh lock (no sudden kick)
+# Soft travel limits: speed is limited by a braking envelope near the end of travel, so the rig
+# decelerates smoothly and never pins at +/-1.000
+SOFT_LIMIT = 0.75
+HARD_LIMIT = 0.95
+BRAKE_ACCEL_FRAC = 0.80  # fraction of MAX_ACCEL used when planning the stop before HARD_LIMIT
 
-# Sticky note: pastel / washed-out yellow under bright light, a bit dim in shadow.
-# Starting values of the "Note ..." trackbars (tune live).
-NOTE_H_LOW = 18
-NOTE_H_HIGH = 40
-NOTE_S_LOW = 12
-NOTE_S_HIGH = 150
-NOTE_V_LOW = 90
+# ================= Detection =================
+BALL_H_LOW = 12
+BALL_H_HIGH = 42
+BALL_S_LOW = 70
+BALL_V_LOW = 105
+BALL_MIN_CONF = 50
+
+NOTE_H_LOW = 14
+NOTE_H_HIGH = 45
+NOTE_S_LOW = 5
+NOTE_S_HIGH = 225
+NOTE_V_LOW = 95
 NOTE_V_HIGH = 255
-NOTE_PALE_FILL = 1   # 1 = fill the washed-out (near white) face of the note when it touches yellow
+NOTE_PALE_FILL = 1
 CROP_WIN_SIZE = 240
 
-class CenterKalman2D:
-    """Kalman filter tracking target offset [dx, dy, vx, vy] relative to frame center."""
+LOCK_FRAMES = 2
+COAST_FRAMES = 10
+SERIAL_HZ = 40.0
+FACE_EVERY_N = 4
 
-    def __init__(self, process_noise=14.0, meas_noise=35.0):
+
+# ================= Filters =================
+class CenterKalman2D:
+    def __init__(self, process_noise=20.0, meas_noise=34.0):
         self.q = process_noise
         self.r = meas_noise
         self.x = np.zeros((4, 1), dtype=np.float32)
@@ -65,131 +94,257 @@ class CenterKalman2D:
         dt = max(float(dt), 1e-3)
         if not self.initialized:
             self.reset_to_center()
-        f = np.array(
-            [[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 1, 0], [0, 0, 0, 1]],
-            dtype=np.float32,
-        )
-        q_mat = np.eye(4, dtype=np.float32) * (self.q * dt)
+        f = np.array([[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 0.92, 0], [0, 0, 0, 0.92]], dtype=np.float32)
         self.x = f @ self.x
-        self.p = f @ self.p @ f.T + q_mat
-        return (
-            float(self.x[0, 0]),
-            float(self.x[1, 0]),
-            float(self.x[2, 0]),
-            float(self.x[3, 0]),
-        )
+        self.p = f @ self.p @ f.T + np.eye(4, dtype=np.float32) * (self.q * dt)
+        return tuple(float(v) for v in self.x[:, 0])
 
     def update_from_center(self, cx, cy, w, h):
         if not self.initialized:
             self.reset_to_center()
-        dx = float(cx) - (w * 0.5)
-        dy = float(cy) - (h * 0.5)
-        z = np.array([[dx], [dy]], dtype=np.float32)
-        h_mat = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32)
-        r_mat = np.eye(2, dtype=np.float32) * self.r
-        y = z - (h_mat @ self.x)
-        s = h_mat @ self.p @ h_mat.T + r_mat
-        k = self.p @ h_mat.T @ np.linalg.inv(s)
-        self.x = self.x + (k @ y)
-        self.p = (np.eye(4, dtype=np.float32) - k @ h_mat) @ self.p
-        return (
-            float(self.x[0, 0]),
-            float(self.x[1, 0]),
-            float(self.x[2, 0]),
-            float(self.x[3, 0]),
-        )
+        z = np.array([[float(cx) - w * 0.5], [float(cy) - h * 0.5]], dtype=np.float32)
+        hm = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32)
+        s = hm @ self.p @ hm.T + np.eye(2, dtype=np.float32) * self.r
+        k = self.p @ hm.T @ np.linalg.inv(s)
+        self.x = self.x + k @ (z - hm @ self.x)
+        self.p = (np.eye(4, dtype=np.float32) - k @ hm) @ self.p
+        return tuple(float(v) for v in self.x[:, 0])
+
+
+class BallStateKalman6D:
+    def __init__(self, pos_q=22.0, rad_q=2.5, pos_r=38.0, rad_r=50.0, r_min=22.0, r_max=95.0):
+        self.pos_q, self.rad_q, self.pos_r, self.rad_r = pos_q, rad_q, pos_r, rad_r
+        self.r_min, self.r_max = r_min, r_max
+        self.x = np.zeros((6, 1), dtype=np.float32)
+        self.p = np.eye(6, dtype=np.float32) * 150.0
+        self.initialized = False
+
+    def reset(self):
+        self.x[:] = 0.0
+        self.p = np.eye(6, dtype=np.float32) * 150.0
+        self.initialized = False
+
+    def init_state(self, cx, cy, r):
+        self.x[:] = 0.0
+        self.x[0, 0], self.x[1, 0], self.x[2, 0] = float(cx), float(cy), float(r)
+        self.p = np.diag([50.0, 50.0, 20.0, 110.0, 110.0, 15.0]).astype(np.float32)
+        self.initialized = True
+
+    def _clamp(self):
+        self.x[2, 0] = max(self.r_min, min(self.r_max, float(self.x[2, 0])))
+        self.x[5, 0] = max(-16.0, min(16.0, float(self.x[5, 0])))
+
+    def predict(self, dt):
+        dt = max(float(dt), 1e-3)
+        if not self.initialized:
+            return None
+        f = np.array([
+            [1, 0, 0, dt, 0, 0], [0, 1, 0, 0, dt, 0], [0, 0, 1, 0, 0, dt],
+            [0, 0, 0, 0.91, 0, 0], [0, 0, 0, 0, 0.91, 0], [0, 0, 0, 0, 0, 0.72],
+        ], dtype=np.float32)
+        q = np.diag([self.pos_q * dt, self.pos_q * dt, self.rad_q * dt,
+                     self.pos_q * 4 * dt, self.pos_q * 4 * dt, self.rad_q * 1.5 * dt]).astype(np.float32)
+        self.x = f @ self.x
+        self._clamp()
+        self.p = f @ self.p @ f.T + q
+        return float(self.x[0, 0]), float(self.x[1, 0]), float(self.x[2, 0])
+
+    def update(self, cx, cy, r, max_r_step=5.0):
+        if not self.initialized:
+            self.init_state(cx, cy, r)
+            return float(self.x[0, 0]), float(self.x[1, 0]), float(self.x[2, 0])
+        pr = float(self.x[2, 0])
+        rc = max(pr - max_r_step, min(pr + max_r_step, float(r)))
+        z = np.array([[float(cx)], [float(cy)], [rc]], dtype=np.float32)
+        h = np.zeros((3, 6), dtype=np.float32)
+        h[0, 0] = h[1, 1] = h[2, 2] = 1
+        rm = np.diag([self.pos_r, self.pos_r, self.rad_r]).astype(np.float32)
+        s = h @ self.p @ h.T + rm
+        k = self.p @ h.T @ np.linalg.inv(s)
+        self.x = self.x + k @ (z - h @ self.x)
+        self._clamp()
+        self.p = (np.eye(6, dtype=np.float32) - k @ h) @ self.p
+        return float(self.x[0, 0]), float(self.x[1, 0]), float(self.x[2, 0])
+
+
+class DetectionGate:
+    """Locks quickly, tolerates single-frame glitches, and drops cleanly when the object leaves."""
+
+    def __init__(self, lock_frames=LOCK_FRAMES, max_jump_px=320.0, max_lost=COAST_FRAMES + 2):
+        self.lock_frames = max(1, int(lock_frames))
+        self.max_jump_px = max_jump_px
+        self.max_lost = max_lost
+        self.reset()
+
+    def reset(self):
+        self.locked = False
+        self.streak = 0
+        self.cand = None
+        self.last = None
+        self.bad = 0
+        self.lost = 0
+        self.gap = 0
+
+    def update(self, det):
+        if det is None:
+            if self.locked:
+                self.lost += 1
+                if self.lost > self.max_lost:
+                    self.reset()
+            else:
+                self.gap += 1
+                if self.gap > 1:  # forgive one missed frame while building a lock
+                    self.streak = 0
+                    self.cand = None
+            return None
+
+        self.gap = 0
+        _, cx, cy, r, _, _, _, _ = det
+        if self.locked:
+            lr = max(self.last[2], 20.0)
+            if math.hypot(cx - self.last[0], cy - self.last[1]) > max(self.max_jump_px, 4.5 * lr):
+                # suspicious jump: ignore it (coast) unless it persists
+                self.bad += 1
+                self.lost += 1
+                if self.bad >= 3:
+                    self.reset()
+                    self.cand, self.streak = (cx, cy, r), 1
+                return None
+            self.lost = 0
+            self.bad = 0
+            self.last = (cx, cy, r)
+            return det
+
+        gate_r = max(self.max_jump_px, 3.0 * max(r, 20.0))
+        if self.cand is not None and math.hypot(cx - self.cand[0], cy - self.cand[1]) <= gate_r:
+            self.streak += 1
+        else:
+            self.streak = 1
+        self.cand = (cx, cy, r)
+        if self.streak >= self.lock_frames:
+            self.locked = True
+            self.last = (cx, cy, r)
+            self.bad = self.lost = 0
+            return det
+        return None
+
+
+# ================= Serial (threaded, never blocks the video loop) =================
+def list_available_ports():
+    ports = []
+    if list_ports is not None:
+        try:
+            for p in list_ports.comports():
+                if p.device and p.device not in ports:
+                    ports.append(p.device)
+        except Exception:
+            pass
+    return ports
+
+
+def find_serial_port(explicit_port):
+    if explicit_port:
+        return explicit_port
+    ports = list_available_ports()
+    for dev in ports:
+        if any(k in dev.lower() for k in ("usb", "acm", "cu.usb")):
+            return dev
+    for dev in ports:
+        if "com" in dev.lower():
+            return dev
+    return None
+
 
 class RigSerialController:
-    """Sends '<pan> <tilt>\\n' at 115200 baud and reads 2-byte 'OK' reply."""
+    """Sends '<pan> <tilt>\\n' from a background thread; main loop only sets targets."""
 
-    def __init__(self, port, baud=115200, timeout=0.05, refresh_s=0.03):
-        self.port = port
-        self.baud = baud
-        self.timeout = timeout
-        self.refresh_s = refresh_s
+    def __init__(self, port, baud=115200, hz=SERIAL_HZ):
         self.ser = None
         self.status = "DRY-RUN (No Serial)"
-        self.last_ack = False
-        self.last_send_t = 0.0
-        self.last_pan = None
-        self.last_tilt = None
+        self.last_ack_t = 0.0
+        self.period = 1.0 / hz
+        self._pan = 0.0
+        self._tilt = 0.0
+        self._lock = threading.Lock()
+        self._run = False
+        self._buf = b""
+        self._thread = None
 
         if serial is None:
             self.status = "PY-SERIAL MISSING"
             return
-
         if not port:
             avail = list_available_ports()
             self.status = f"NO PORT FOUND (Avail: {', '.join(avail) if avail else 'none'})"
             return
-
         try:
-            self.ser = serial.Serial(
-                port=port,
-                baudrate=baud,
-                bytesize=serial.EIGHTBITS,
-                parity=serial.PARITY_NONE,
-                stopbits=serial.STOPBITS_ONE,
-                timeout=timeout,
-                xonxoff=False,
-                rtscts=False,
-                dsrdtr=False,
-            )
+            self.ser = serial.Serial(port=port, baudrate=baud, bytesize=serial.EIGHTBITS,
+                                     parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE,
+                                     timeout=0, write_timeout=0.2,
+                                     xonxoff=False, rtscts=False, dsrdtr=False)
             time.sleep(2.0)
             self.ser.reset_input_buffer()
             self.status = f"CONNECTED: {port} @ {baud}"
+            self._run = True
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
         except Exception as exc:
             self.ser = None
             avail = list_available_ports()
-            avail_str = f" | Avail: {', '.join(avail)}" if avail else ""
-            self.status = f"PORT OPEN FAIL ({port}: {exc}){avail_str}"
+            self.status = f"PORT OPEN FAIL ({port}: {exc})" + (f" | Avail: {', '.join(avail)}" if avail else "")
+
+    def _worker(self):
+        next_t = time.monotonic()
+        last_sent = None
+        while self._run:
+            now = time.monotonic()
+            if now < next_t:
+                time.sleep(min(0.002, next_t - now))
+                continue
+            next_t = now + self.period
+            with self._lock:
+                p, t = self._pan, self._tilt
+            cur = (round(p, 3), round(t, 3))
+            try:
+                if cur != last_sent or (now - self.last_ack_t) > 0.5:
+                    self.ser.write(f"{cur[0]:.3f} {cur[1]:.3f}\n".encode("ascii"))
+                    last_sent = cur
+                n = self.ser.in_waiting
+                if n:
+                    self._buf = (self._buf + self.ser.read(n))[-16:]
+                    if b"OK" in self._buf:
+                        self.last_ack_t = time.monotonic()
+                        self._buf = b""
+            except Exception as exc:
+                self.status = f"SERIAL I/O ERR ({exc})"
+                time.sleep(0.2)
+
+    @property
+    def ack(self):
+        return (time.monotonic() - self.last_ack_t) < 0.5
 
     def send(self, pan, tilt, force=False):
         pan_c = round(max(-1.0, min(1.0, float(pan))), 3)
         tilt_c = round(max(-1.0, min(1.0, float(tilt))), 3)
-        now = time.monotonic()
-
-        moved = (
-            self.last_pan is None
-            or self.last_tilt is None
-            or abs(pan_c - self.last_pan) >= 0.004
-            or abs(tilt_c - self.last_tilt) >= 0.004
-        )
-        if not force and not moved and (now - self.last_send_t) < self.refresh_s:
-            return pan_c, tilt_c, self.last_ack
-
-        line = f"{pan_c:.3f} {tilt_c:.3f}\n".encode("ascii")
-        if self.ser is not None and self.ser.is_open:
-            try:
-                self.ser.reset_input_buffer()
-                self.ser.write(line)
-                self.ser.flush()
-                reply = self.ser.read(2)
-                self.last_ack = reply == b"OK"
-                self.last_send_t = now
-                self.last_pan = pan_c
-                self.last_tilt = tilt_c
-            except Exception as exc:
-                self.last_ack = False
-                self.status = f"SERIAL I/O ERR ({exc})"
-        else:
-            self.last_ack = False
-            self.last_send_t = now
-            self.last_pan = pan_c
-            self.last_tilt = tilt_c
-
-        return pan_c, tilt_c, self.last_ack
+        with self._lock:
+            self._pan, self._tilt = pan_c, tilt_c
+        return pan_c, tilt_c, self.ack
 
     def close(self):
+        self._run = False
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
         if self.ser is not None and self.ser.is_open:
             try:
-                self.ser.write(b"0.000 0.000\n")
+                self.ser.write(b"0 0\n")
                 self.ser.flush()
                 time.sleep(0.05)
                 self.ser.close()
             except Exception:
                 pass
 
+
+# ================= Camera (threaded latest-frame reader = low latency) =================
 def _try_open_camera_index(idx):
     for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
         cap = cv2.VideoCapture(idx, backend)
@@ -200,502 +355,390 @@ def _try_open_camera_index(idx):
         cap.release()
     return None
 
-def open_connected_camera(camera_arg):
-    """Opens external camera (indices 1..6) first unless --camera is explicitly passed."""
-    if camera_arg is not None:
-        cap = _try_open_camera_index(camera_arg)
-        return cap, camera_arg
 
+def open_connected_camera(camera_arg):
+    if camera_arg is not None:
+        return _try_open_camera_index(camera_arg), camera_arg
     for idx in range(1, 7):
         cap = _try_open_camera_index(idx)
         if cap is not None:
             return cap, idx
-
     cap = _try_open_camera_index(0)
-    if cap is not None:
-        return cap, 0
+    return (cap, 0) if cap is not None else (None, None)
 
-    return None, None
 
-def list_available_ports():
-    ports = []
-    if list_ports is not None:
+class CameraStream:
+    def __init__(self, cap):
+        self.cap = cap
         try:
-            for p in list_ports.comports():
-                if p.device and p.device not in ports:
-                    ports.append(p.device)
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         except Exception:
             pass
-    for pat in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyS*", "/dev/cu.usb*"):
-        for dev in sorted(glob.glob(pat)):
-            if dev not in ports:
-                ports.append(dev)
-    return ports
+        self.frame = None
+        self.seq = 0
+        self.ok = True
+        self.lock = threading.Lock()
+        self.run = True
+        self.t = threading.Thread(target=self._loop, daemon=True)
+        self.t.start()
 
-def find_serial_port(explicit_port):
-    if explicit_port:
-        return explicit_port
-    ports = list_available_ports()
-    for dev in ports:
-        low = dev.lower()
-        if any(k in low for k in ("usb", "acm", "cu.usb")):
-            return dev
-    for dev in ports:
-        if "com" in dev.lower():
-            return dev
-    return None
-
-def get_skin_mask(hsv):
-    m1 = cv2.inRange(hsv, np.array([0, 25, 50]), np.array([15, 145, 220]))
-    m2 = cv2.inRange(hsv, np.array([168, 25, 50]), np.array([180, 145, 220]))
-    return cv2.dilate(cv2.bitwise_or(m1, m2), np.ones((5, 5), np.uint8), iterations=1)
-
-# --------------------------------------------------------------------------- #
-# Object 1: Yellow/orange ping pong ball detector
-#
-# Why the old one fired on skin / shadows (0.2x "balls" on a jaw or hand) and what
-# changed:
-#  1. Tighter default HSV (H>=18, S>=110, V>=140): skin (H 0-16, S 40-130) no longer
-#     passes the colour test in the first place.
-#  2. Skin pixels are REMOVED from the colour mask before contours are found, and a
-#     blob whose surroundings are mostly skin is rejected (skin-overlap test).
-#  3. Strict shape test: circularity, solidity, aspect, and "fill" (blob area /
-#     area of its enclosing circle) so ragged skin patches fail. Blobs clipped by the
-#     frame edge get relaxed circularity (a ball half out of frame is still a ball).
-#  4. "Vivid" test: mean S and V inside the blob must be high.
-#  5. Only detections with conf >= min_conf are returned at all, and BallConfirmer
-#     (below) requires the same blob in 2 consecutive frames before it is shown.
-# Return format is unchanged:
-#   (label, cx, cy, radius, area, conf, (x, y, bw, bh), cnt)  and a mask.
-# --------------------------------------------------------------------------- #
-def detect_ball(hsv, low, high, skin_mask, min_conf=0.60):
-    h_img, w_img = hsv.shape[:2]
-    raw = cv2.inRange(hsv, low, high)
-    mask = cv2.bitwise_and(raw, cv2.bitwise_not(skin_mask))  # drop anything that looks like skin
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-
-    skin_in_raw = cv2.bitwise_and(raw, skin_mask)
-    s_lo, v_lo = int(low[1]), int(low[2])
-
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best = None
-    best_score = 0.0
-    for c in cnts:
-        area = cv2.contourArea(c)
-        if area < 450:
-            continue
-        peri = cv2.arcLength(c, True)
-        if peri <= 0:
-            continue
-        x, y, w, h = cv2.boundingRect(c)
-        border = x <= 1 or y <= 1 or (x + w) >= w_img - 1 or (y + h) >= h_img - 1
-        circ = (4.0 * math.pi * area) / (peri * peri)
-        hull_area = cv2.contourArea(cv2.convexHull(c))
-        solidity = (area / hull_area) if hull_area > 0 else 0.0
-        (cx_c, cy_c), radius = cv2.minEnclosingCircle(c)
-        aspect = w / float(h) if h else 0.0
-        fill = area / (math.pi * radius * radius) if radius > 0 else 0.0
-
-        if radius < 13:
-            continue
-        if border:
-            # clipped by the frame edge: only demand a solid, smooth blob
-            if circ < 0.45 or solidity < 0.88 or not (0.35 <= aspect <= 2.8):
+    def _loop(self):
+        while self.run:
+            ok, f = self.cap.read()
+            if not ok or f is None:
+                self.ok = False
+                time.sleep(0.01)
                 continue
-        else:
-            if circ < 0.62 or solidity < 0.88 or not (0.70 <= aspect <= 1.45) or fill < 0.68:
-                continue
+            with self.lock:
+                self.frame = f
+                self.seq += 1
 
-        # Region of interest around the blob (for colour / skin statistics)
-        pad = 8
-        x1, y1 = max(0, x - pad), max(0, y - pad)
-        x2, y2 = min(w_img, x + w + pad), min(h_img, y + h + pad)
-        blob = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
-        cv2.drawContours(blob, [c - np.array([[x1, y1]], dtype=np.int32)], -1, 255, -1)
-        blob_px = float(max(1, cv2.countNonZero(blob)))
+    def read(self, last_seq):
+        with self.lock:
+            if self.frame is None or self.seq == last_seq:
+                return None, last_seq
+            return self.frame.copy(), self.seq
 
-        # Vivid colour inside the blob (skin / shadow patches are duller)
-        roi_hsv = hsv[y1:y2, x1:x2]
-        mean_s = float(cv2.mean(roi_hsv[:, :, 1], mask=blob)[0])
-        mean_v = float(cv2.mean(roi_hsv[:, :, 2], mask=blob)[0])
-        if mean_s < s_lo + 15 or mean_v < v_lo + 20:
-            continue
+    def release(self):
+        self.run = False
+        self.t.join(timeout=0.5)
+        self.cap.release()
 
-        # Skin overlap: how much of the (padded) blob area was skin-coloured before removal
-        grown = cv2.dilate(blob, np.ones((9, 9), np.uint8))
-        grown_px = float(max(1, cv2.countNonZero(grown)))
-        skin_ratio = cv2.countNonZero(cv2.bitwise_and(skin_in_raw[y1:y2, x1:x2], grown)) / grown_px
-        if skin_ratio > 0.35:
-            continue
-        skin_factor = 1.0 - min(1.0, skin_ratio / 0.35) * 0.5
 
-        vivid = min(1.0, (mean_s - s_lo) / 90.0) * 0.5 + min(1.0, (mean_v - v_lo) / 90.0) * 0.5
-        conf = min(
-            1.0,
-            0.35 * min(1.0, circ / 0.80) + 0.25 * solidity + 0.20 * min(1.0, fill / 0.85) + 0.20 * vivid,
-        ) * skin_factor
-        if conf < min_conf:
-            continue
+# ================= Skin / face rejection =================
+class FaceMasker:
+    """Marks face skin so faces/hoods are never mistaken for objects."""
 
-        score = area * conf
-        if score > best_score:
-            best_score = score
-            best = ("Ping Pong Ball", float(cx_c), float(cy_c), float(radius), area, conf, (x, y, w, h), c)
-    return best, mask
+    def __init__(self):
+        self.cascade = None
+        try:
+            c = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            if not c.empty():
+                self.cascade = c
+        except Exception:
+            pass
+        self.boxes = []
+        self.age = 99
+        self.n = 0
 
-class BallConfirmer:
-    """A ping pong ball detection is only shown once the same blob was seen in 2 frames in a row."""
+    def update(self, gray):
+        self.n += 1
+        if self.cascade is None:
+            return
+        if self.n % FACE_EVERY_N == 1:
+            small = cv2.resize(gray, None, fx=0.5, fy=0.5)
+            f = self.cascade.detectMultiScale(small, 1.15, 5, minSize=(40, 40))
+            if len(f):
+                self.boxes = [(int(x * 2), int(y * 2), int(w * 2), int(h * 2)) for x, y, w, h in f]
+                self.age = 0
+                return
+        self.age += 1
+        if self.age > 20:
+            self.boxes = []
 
-    def __init__(self, need=2):
-        self.need = need
-        self.reset()
 
-    def reset(self):
-        self.last = None
-        self.count = 0
+def get_skin_mask(hsv, face_boxes=()):
+    m1 = cv2.inRange(hsv, np.array([0, 28, 55]), np.array([14, 145, 220]))
+    m2 = cv2.inRange(hsv, np.array([168, 28, 55]), np.array([180, 145, 220]))
+    skin = cv2.bitwise_or(m1, m2)
+    if face_boxes:
+        face_zone = np.zeros_like(skin)
+        for x, y, w, h in face_boxes:
+            px, py = int(0.15 * w), int(0.2 * h)
+            cv2.rectangle(face_zone, (x - px, y - py), (x + w + px, y + h + py), 255, -1)
+        relaxed = cv2.inRange(hsv, np.array([0, 20, 50]), np.array([32, 210, 255]))
+        skin = cv2.bitwise_or(skin, cv2.bitwise_and(relaxed, face_zone))
+    return cv2.dilate(skin, np.ones((5, 5), np.uint8), iterations=1)
 
-    def update(self, det):
-        if det is None:
-            self.reset()
-            return None
-        _, cx, cy, r, _, _, _, _ = det
-        if self.last is not None and math.hypot(cx - self.last[0], cy - self.last[1]) <= 2.0 * max(r, self.last[2]):
-            self.count += 1
-        else:
-            self.count = 1
-        self.last = (cx, cy, r)
-        return det if self.count >= self.need else None
 
-# --------------------------------------------------------------------------- #
-# Object 2: Soccer ball ("Football") detector
-#
-# Same detection pipeline as before (ring-contrast dark patches -> tight
-# grouping -> Hough refinement -> ball-body validation). What is new here is
-# all about STABILITY, so the drawn circle, its centre and its radius stop
-# jumping / flickering from frame to frame:
-#
-#  A. Radius prior: when the previous (smoothed) circle is known, the radius
-#     estimate is blended towards it and Hough only searches a narrow radius
-#     band around it (0.85x .. 1.20x) instead of 0.7x .. 1.5x. Small lighting
-#     or patch changes can no longer flip the radius between very different
-#     Hough peaks.
-#  B. Hough uses a stronger blur (less sensitive to lighting / texture noise)
-#     and, instead of taking ONE best circle, averages the few near-best valid
-#     circles (weighted), which removes most single-peak flicker.
-#  C. FootballStabilizer is much stronger (see class docstring): slow EMA,
-#     radius median + step limit, centre deadzone + step limit, outlier
-#     rejection, and a 1-2 frame hold with decaying confidence.
-#
-# Return format is unchanged:
-#   (label, cx, cy, radius, area, conf, (x, y, bw, bh), cnt)  and a mask.
-# --------------------------------------------------------------------------- #
-def _make_circle_det(cx, cy, r, conf, shape):
+# ================= Shared circle helpers =================
+def _make_circle_det(cx, cy, r, conf, shape, label="Football", r_min=22.0, r_max=95.0,
+                     min_conf=SOCCER_MIN_DET_CONF):
+    if float(conf) < min_conf:
+        return None
     h_img, w_img = shape[:2]
-    cx, cy, r = float(cx), float(cy), float(r)
-    x1 = max(0, int(round(cx - r)))
-    y1 = max(0, int(round(cy - r)))
-    x2 = min(w_img, int(round(cx + r)))
-    y2 = min(h_img, int(round(cy + r)))
-    cnt = cv2.ellipse2Poly(
-        (int(round(cx)), int(round(cy))), (int(round(r)), int(round(r))), 0, 0, 360, 15
-    ).reshape(-1, 1, 2)
-    return ("Football", cx, cy, r, math.pi * r * r, float(conf), (x1, y1, max(1, x2 - x1), max(1, y2 - y1)), cnt)
+    cx, cy, r = float(cx), float(cy), max(r_min, min(r_max, float(r)))
+    x1, y1 = max(0, int(round(cx - r))), max(0, int(round(cy - r)))
+    x2, y2 = min(w_img, int(round(cx + r))), min(h_img, int(round(cy + r)))
+    cnt = cv2.ellipse2Poly((int(round(cx)), int(round(cy))), (int(round(r)), int(round(r))), 0, 0, 360, 12).reshape(-1, 1, 2)
+    return (label, cx, cy, r, math.pi * r * r, float(conf), (x1, y1, max(1, x2 - x1), max(1, y2 - y1)), cnt)
 
-class FootballStabilizer:
-    """
-    Heavy smoothing for the football circle + short memory used as a detection prior.
 
-      * Centre: slow EMA (alpha_c) with a small deadzone (sub-pixel noise does
-        not move the circle at all) and a per-frame step limit. The EMA speeds
-        up automatically for genuinely large moves so real motion is not laggy.
-      * Radius: median of the last few radii, then a much slower EMA (alpha_r)
-        and a tight per-frame change limit (max_radius_step of the radius).
-      * Outliers: a detection that jumps too far, or whose radius changes too
-        much, is ignored like a missed frame. If it persists for
-        `reacquire_after` frames in a row the stabilizer re-locks onto it.
-      * Hold: on a missed / rejected frame the last circle is kept for up to
-        `hold_frames` frames with confidence decaying by `hold_decay` each frame
-        (so it falls under MIN_MOVE_CONF and the rig stops following by itself).
-      * Confidence is lightly smoothed too, so it does not flicker around the
-        move threshold.
-    """
+class BallStabilizer:
+    """Smooths centre/radius/confidence of a circular target and bridges short detection gaps.
 
-    def __init__(
-        self,
-        alpha_c=0.18,
-        alpha_r=0.08,
-        max_miss=3,
-        hold_frames=2,
-        hold_decay=0.85,
-        deadzone=0.04,
-        max_center_step=0.45,
-        max_radius_step=0.04,
-        gate_dist=1.0,
-        gate_ratio=(0.70, 1.40),
-        reacquire_after=4,
-        r_hist=5,
-    ):
-        self.alpha_c = alpha_c
-        self.alpha_r = alpha_r
-        self.max_miss = max_miss
-        self.hold_frames = hold_frames
-        self.hold_decay = hold_decay
-        self.deadzone = deadzone
-        self.max_center_step = max_center_step
-        self.max_radius_step = max_radius_step
-        self.gate_dist = gate_dist
-        self.gate_ratio = gate_ratio
-        self.reacquire_after = reacquire_after
-        self.r_hist_len = r_hist
+    Used for both the ping pong ball and the football (different radius limits)."""
+
+    def __init__(self, label="Football", r_min=22.0, r_max=95.0, min_conf=SOCCER_MIN_DET_CONF,
+                 max_miss=8, hold_frames=6, hold_decay=0.95, gate_dist=2.6,
+                 gate_ratio=(0.50, 1.80), reacquire_after=3, max_r_step=2.5,
+                 rad_q=1.2, rad_r=110.0, pos_q=22.0, pos_r=38.0):
+        self.label, self.r_min, self.r_max, self.min_conf = label, r_min, r_max, min_conf
+        self.kf6 = BallStateKalman6D(pos_q=pos_q, pos_r=pos_r, rad_q=rad_q, rad_r=rad_r, r_min=r_min, r_max=r_max)
+        self.max_miss, self.hold_frames, self.hold_decay = max_miss, hold_frames, hold_decay
+        self.gate_dist, self.gate_ratio = gate_dist, gate_ratio
+        self.reacquire_after, self.max_r_step = reacquire_after, max_r_step
         self.reset()
 
     def reset(self):
-        self.prev = None  # (cx, cy, r) smoothed
+        self.kf6.reset()
+        self.prev = None
         self.conf = 0.0
         self.miss = 0
         self.outliers = 0
-        self.r_hist = []
 
     @property
     def prior(self):
         return self.prev if (self.prev is not None and self.miss <= self.max_miss) else None
 
-    def _held(self, shape):
-        """Return the last circle with decayed confidence, or None once the hold has run out."""
+    def _det(self, cx, cy, r, conf, shape):
+        return _make_circle_det(cx, cy, r, conf, shape, self.label, self.r_min, self.r_max, self.min_conf)
+
+    def _held(self, shape, dt, pred=None):
         self.miss += 1
-        if self.prev is None:
+        if self.prev is None or not self.kf6.initialized:
             return None
         if self.miss > self.max_miss:
             self.reset()
             return None
         if self.miss > self.hold_frames:
             return None
-        cx, cy, r = self.prev
-        return _make_circle_det(cx, cy, r, self.conf * (self.hold_decay ** self.miss), shape)
+        held_conf = self.conf * (self.hold_decay ** self.miss)
+        if held_conf < self.min_conf:
+            return None
+        if pred is None:
+            pred = self.kf6.predict(dt)
+        if pred is None:
+            return None
+        self.prev = pred
+        return self._det(*pred, held_conf, shape)
 
     def _lock(self, cx, cy, r, conf):
-        self.prev = (cx, cy, r)
+        self.kf6.init_state(cx, cy, r)
+        self.prev = (float(cx), float(cy), float(r))
         self.conf = conf
         self.miss = 0
         self.outliers = 0
-        self.r_hist = [r]
 
-    def update(self, det, shape):
-        if det is None:
-            return self._held(shape)
-
+    def update(self, det, shape, dt=1.0 / 30.0):
+        if det is None or float(det[5]) < self.min_conf:
+            return self._held(shape, dt)
         _, cx, cy, r, _, conf, _, _ = det
-
-        if self.prev is None:
+        if self.prev is None or not self.kf6.initialized:
             self._lock(cx, cy, r, conf)
-            return _make_circle_det(cx, cy, r, conf, shape)
-
-        pcx, pcy, pr = self.prev
+            return self._det(cx, cy, r, conf, shape)
+        pred = self.kf6.predict(dt)
+        pcx, pcy, pr = pred if pred is not None else self.prev
         dist = math.hypot(cx - pcx, cy - pcy)
         ratio = r / max(pr, 1e-3)
-
-        # Outlier: too far away or wrong size -> treat as a miss, unless it persists.
-        if dist > self.gate_dist * pr or not (self.gate_ratio[0] <= ratio <= self.gate_ratio[1]):
+        if dist > self.gate_dist * max(pr, 28.0) or not (self.gate_ratio[0] <= ratio <= self.gate_ratio[1]):
             self.outliers += 1
             if self.outliers >= self.reacquire_after:
                 self._lock(cx, cy, r, conf)
-                return _make_circle_det(cx, cy, r, conf, shape)
-            return self._held(shape)
-
+                return self._det(cx, cy, r, conf, shape)
+            return self._held(shape, dt, pred)  # do not feed outliers into the filter
         self.outliers = 0
         self.miss = 0
+        r_in = pr + 0.5 * (r - pr)  # radius is the noisiest measurement: blend toward previous
+        scx, scy, sr = self.kf6.update(cx, cy, r_in, max_r_step=self.max_r_step)
+        # confidence rises quickly, falls slowly -> no 1.00 -> 0.73 -> 0.97 flicker
+        a = 0.30 if conf > self.conf else 0.10
+        self.conf += a * (conf - self.conf)
+        self.prev = (scx, scy, sr)
+        return self._det(scx, scy, sr, max(self.conf, self.min_conf), shape)
 
-        # ---- Radius: median -> slow EMA -> step limit ----
-        self.r_hist.append(r)
-        if len(self.r_hist) > self.r_hist_len:
-            self.r_hist.pop(0)
-        r_med = float(np.median(self.r_hist))
-        dr = self.alpha_r * (r_med - pr)
-        lim_r = self.max_radius_step * pr
-        dr = max(-lim_r, min(lim_r, dr))
-        new_r = pr + dr
 
-        # ---- Centre: deadzone -> adaptive slow EMA -> step limit ----
-        if dist < self.deadzone * pr:
-            new_cx, new_cy = pcx, pcy
+FootballStabilizer = BallStabilizer  # backwards-compatible name
+
+
+# ================= Ping pong ball =================
+def detect_ball(hsv, low, high, skin_mask, min_conf=0.55, prior=None):
+    h_img, w_img = hsv.shape[:2]
+    raw = cv2.inRange(hsv, low, high)
+    mask = cv2.bitwise_and(raw, cv2.bitwise_not(skin_mask))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    skin_in_raw = cv2.bitwise_and(raw, skin_mask)
+    s_lo, v_lo = int(low[1]), int(low[2])
+
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best, best_score = None, 0.0
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < 180:
+            continue
+        peri = cv2.arcLength(c, True)
+        if peri <= 0:
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        (cx_c, cy_c), radius = cv2.minEnclosingCircle(c)
+        # candidates close to the last known ball get relaxed shape rules (motion blur, partial occlusion)
+        near = prior is not None and math.hypot(cx_c - prior[0], cy_c - prior[1]) < 2.5 * max(prior[2], 20.0)
+        if area < 280 and not near:
+            continue
+
+        border = x <= 1 or y <= 1 or (x + w) >= w_img - 1 or (y + h) >= h_img - 1
+        circ = (4.0 * math.pi * area) / (peri * peri)
+        hull = cv2.convexHull(c)
+        hull_area = cv2.contourArea(hull)
+        solidity = (area / hull_area) if hull_area > 0 else 0.0
+        aspect = w / float(h) if h else 0.0
+        fill = area / (math.pi * radius * radius) if radius > 0 else 0.0
+
+        if radius < (9 if near else 11):
+            continue
+        if border:
+            if circ < (0.28 if near else 0.32) or solidity < (0.68 if near else 0.75) or not (0.30 <= aspect <= 3.2):
+                continue
+        elif near:
+            if circ < 0.32 or solidity < 0.68 or not (0.45 <= aspect <= 2.2) or fill < 0.40:
+                continue
         else:
-            move = min(1.0, dist / (0.6 * max(pr, 1e-3)))
-            gain = self.alpha_c + (0.5 - self.alpha_c) * move * move
-            step = min(gain * dist, self.max_center_step * pr)
-            new_cx = pcx + (cx - pcx) / dist * step
-            new_cy = pcy + (cy - pcy) / dist * step
+            if circ < 0.42 or solidity < 0.74 or not (0.55 <= aspect <= 1.75) or fill < 0.48:
+                continue
 
-        # ---- Confidence: light smoothing ----
-        self.conf = 0.6 * self.conf + 0.4 * conf
-        self.prev = (new_cx, new_cy, new_r)
-        return _make_circle_det(new_cx, new_cy, new_r, self.conf, shape)
+        pad = 8
+        x1, y1 = max(0, x - pad), max(0, y - pad)
+        x2, y2 = min(w_img, x + w + pad), min(h_img, y + h + pad)
+        blob = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+        cv2.drawContours(blob, [hull - np.array([[x1, y1]], dtype=np.int32)], -1, 255, -1)
+        roi_hsv = hsv[y1:y2, x1:x2]
+        mean_s = float(cv2.mean(roi_hsv[:, :, 1], mask=blob)[0])
+        mean_v = float(cv2.mean(roi_hsv[:, :, 2], mask=blob)[0])
+        if mean_s < s_lo * 0.65 or mean_v < v_lo * 0.65:
+            continue
 
-def _patch_ring_stats(gray, cnt):
-    """
-    Returns (contrast, ring_mean, ring_dark_frac) for a dark contour:
-    how much brighter the ring around the patch is than the patch itself.
-    Real ball patches sit on white panels; clothing folds sit on more dark.
-    """
+        grown = cv2.dilate(blob, np.ones((7, 7), np.uint8))
+        grown_px = float(max(1, cv2.countNonZero(grown)))
+        skin_ratio = cv2.countNonZero(cv2.bitwise_and(skin_in_raw[y1:y2, x1:x2], grown)) / grown_px
+        if skin_ratio > 0.55:
+            continue
+        skin_factor = 1.0 - min(1.0, max(0.0, skin_ratio - 0.30) / 0.25) * 0.30
+
+        vivid = min(1.0, max(0.0, mean_s - s_lo * 0.65) / 75.0) * 0.5 + min(1.0, max(0.0, mean_v - v_lo * 0.65) / 75.0) * 0.5
+        conf = min(1.0, 0.35 * min(1.0, circ / 0.70) + 0.25 * solidity + 0.20 * min(1.0, fill / 0.75) + 0.20 * max(0.45, vivid)) * skin_factor + 0.06
+        conf = min(1.0, conf)
+        if conf < (min_conf * 0.75 if near else min_conf):
+            continue
+        score = area * conf * (1.6 if near else 1.0)
+        if score > best_score:
+            best_score, best = score, ("Ping Pong Ball", float(cx_c), float(cy_c), float(radius), area, conf, (x, y, w, h), hull)
+    return best, mask
+
+
+class BallConfirmer:
+    def __init__(self, need=1, tolerate=2):
+        self.need = max(1, int(need))
+        self.tolerate = tolerate
+        self.reset()
+
+    def reset(self):
+        self.last = None
+        self.count = 0
+        self.miss = 0
+
+    def update(self, det):
+        if det is None:
+            self.miss += 1
+            if self.miss > self.tolerate:
+                self.reset()
+            return None
+        self.miss = 0
+        _, cx, cy, r, _, _, _, _ = det
+        if self.last is not None and math.hypot(cx - self.last[0], cy - self.last[1]) <= 4.0 * max(r, self.last[2]):
+            self.count += 1
+        else:
+            self.count = 1
+        self.last = (cx, cy, r)
+        return det if self.count >= self.need else None
+
+
+# ================= Soccer ball =================
+def _panel_ring_contrast(gray_s, sat_s, cnt):
     x, y, w, h = cv2.boundingRect(cnt)
-    k = max(3, int(0.5 * max(w, h)))
+    k = max(5, int(0.65 * max(w, h)))
     pad = k + 2
-    h_img, w_img = gray.shape[:2]
+    h_img, w_img = gray_s.shape[:2]
     x1, y1 = max(0, x - pad), max(0, y - pad)
     x2, y2 = min(w_img, x + w + pad), min(h_img, y + h + pad)
-    roi = gray[y1:y2, x1:x2]
-    if roi.size == 0:
-        return 0.0, 0.0, 1.0
-    m = np.zeros(roi.shape, dtype=np.uint8)
+    roi_g, roi_s = gray_s[y1:y2, x1:x2], sat_s[y1:y2, x1:x2]
+    if roi_g.size == 0:
+        return 0.0, 0.0, 255.0
+    m = np.zeros(roi_g.shape, dtype=np.uint8)
     cv2.drawContours(m, [cnt - np.array([[x1, y1]], dtype=np.int32)], -1, 255, -1)
     se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
     ring = cv2.bitwise_and(cv2.dilate(m, se), cv2.bitwise_not(m))
-    if cv2.countNonZero(ring) < 10 or cv2.countNonZero(m) == 0:
-        return 0.0, 0.0, 1.0
-    patch_mean = float(cv2.mean(roi, mask=m)[0])
-    ring_mean = float(cv2.mean(roi, mask=ring)[0])
-    ring_vals = roi[ring > 0]
-    ring_dark_frac = float(np.count_nonzero(ring_vals < patch_mean + 35)) / float(ring_vals.size)
-    return ring_mean - patch_mean, ring_mean, ring_dark_frac
+    if cv2.countNonZero(ring) < 12 or cv2.countNonZero(m) == 0:
+        return 0.0, 0.0, 255.0
+    patch_g = float(cv2.mean(roi_g, mask=m)[0])
+    ring_g = float(cv2.mean(roi_g, mask=ring)[0])
+    ring_sat = float(cv2.mean(roi_s, mask=ring)[0])
+    return ring_g - patch_g, ring_g, ring_sat
 
-def _is_dark_patch(cnt, min_area, max_area):
-    """
-    Strict check that a dark contour looks like a pentagon/hexagon patch:
-    right size for this frame, compact, solid, not extremely elongated.
-    """
-    area = cv2.contourArea(cnt)
-    if area < min_area or area > max_area:
-        return False
-    peri = cv2.arcLength(cnt, True)
-    if peri <= 0:
-        return False
-    circ = (4.0 * math.pi * area) / (peri * peri)
-    if circ < 0.35:
-        return False
-    hull_area = cv2.contourArea(cv2.convexHull(cnt))
-    solidity = (area / hull_area) if hull_area > 0 else 0.0
-    if solidity < 0.70:
-        return False
-    x, y, w, h = cv2.boundingRect(cnt)
-    aspect = w / float(h) if h else 0.0
-    if not (0.33 <= aspect <= 3.0):
-        return False
-    # Extent: a patch fills a decent share of its bounding box
-    if area / float(max(1, w * h)) < 0.35:
-        return False
-    approx = cv2.approxPolyDP(cnt, 0.06 * peri, True)
-    return 3 <= len(approx) <= 9
-
-def _refine_with_hough(gray_blur, cx, cy, r_est, patch_pts, min_r, max_r, r_prior=None):
-    """
-    Snap the estimated ball circle to the actual outline using HoughCircles in a small ROI.
-
-    Stability changes:
-      * with a radius prior the search band is narrow (0.85x..1.20x of the prior),
-      * the few best valid circles are averaged (weighted) instead of picking one peak.
-    """
-    h_img, w_img = gray_blur.shape[:2]
-    half = int(1.9 * r_est + 12)
-    x1, y1 = max(0, int(cx) - half), max(0, int(cy) - half)
-    x2, y2 = min(w_img, int(cx) + half), min(h_img, int(cy) + half)
-    roi = gray_blur[y1:y2, x1:x2]
-    if roi.shape[0] < 20 or roi.shape[1] < 20:
-        return None
-
-    if r_prior is not None:
-        lo = int(max(min_r, 0.85 * r_prior))
-        hi = int(min(max_r, 1.20 * r_prior))
-    else:
-        lo = int(max(min_r, 0.7 * r_est))
-        hi = int(min(max_r, 1.5 * r_est))
-    if hi <= lo:
-        return None
-    try:
-        circles = cv2.HoughCircles(
-            roi, cv2.HOUGH_GRADIENT, dp=1.0, minDist=max(roi.shape) * 0.25,
-            param1=90, param2=18, minRadius=lo, maxRadius=hi,
-        )
-    except cv2.error:
-        return None
-    if circles is None:
-        return None
-
-    valid = []  # (cost, gx, gy, hr)
-    for (hx, hy, hr) in circles[0][:8]:
-        gx, gy = hx + x1, hy + y1
-        if math.hypot(gx - cx, gy - cy) > 0.7 * hr:
-            continue
-        # every dark patch centre must fall inside this circle
-        if any(math.hypot(px - gx, py - gy) > 1.05 * hr for px, py in patch_pts):
-            continue
-        cost = math.hypot(gx - cx, gy - cy) / hr + abs(hr - r_est) / r_est
-        valid.append((cost, float(gx), float(gy), float(hr)))
-    if not valid:
-        return None
-
-    valid.sort(key=lambda t: t[0])
-    best_cost = valid[0][0]
-    near = [v for v in valid[:4] if v[0] <= best_cost + 0.12]
-    wts = np.array([1.0 / (v[0] + 0.05) for v in near], dtype=np.float64)
-    wts /= wts.sum()
-    gx = float(sum(w * v[1] for w, v in zip(wts, near)))
-    gy = float(sum(w * v[2] for w, v in zip(wts, near)))
-    hr = float(sum(w * v[3] for w, v in zip(wts, near)))
-    return gx, gy, hr
 
 def detect_football_bright_lab(bgr, hsv, dark_v_max, min_conf, clahe, skin_mask=None, prior=None):
-    """
-    Bright-lab football detector: CLAHE + adaptive dark-patch segmentation,
-    ring-contrast patch validation, tight grouping, Hough circle refinement and
-    ball-body validation (dark/light mix, skin overlap, plausible size).
-    `prior` = (cx, cy, r) of the smoothed previous circle (from FootballStabilizer).
-    """
+    eff_min_conf = max(SOCCER_MIN_DET_CONF, float(min_conf))
     h_img, w_img = bgr.shape[:2]
     short = float(min(h_img, w_img))
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    eq_gray = clahe.apply(gray)
-    blur_gray = cv2.GaussianBlur(eq_gray, (7, 7), 0)
-    gray_s = cv2.GaussianBlur(gray, (5, 5), 0)  # un-equalised brightness for ring / body tests
-    gray_h = cv2.GaussianBlur(gray, (9, 9), 2)  # stronger blur for Hough -> less lighting/texture noise
+    blur = cv2.GaussianBlur(clahe.apply(gray), (7, 7), 0)
+    gray_s = cv2.GaussianBlur(gray, (5, 5), 0)
+    sat_s = cv2.GaussianBlur(hsv[:, :, 1], (5, 5), 0)
 
-    adapt_dark = cv2.adaptiveThreshold(
-        blur_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 8,
-    )
-    _, thresh_dark = cv2.threshold(blur_gray, min(230, max(40, dark_v_max)), 255, cv2.THRESH_BINARY_INV)
-    dark_hsv = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, dark_v_max]))
+    adapt_dark = cv2.adaptiveThreshold(blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 10)
+    _, thresh_dark = cv2.threshold(blur, min(210, max(35, dark_v_max)), 255, cv2.THRESH_BINARY_INV)
+    dark_panels = cv2.bitwise_and(adapt_dark, thresh_dark)
+    dark_panels = cv2.morphologyEx(dark_panels, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+    dark_panels = cv2.morphologyEx(dark_panels, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=1)
 
-    dark_mask = cv2.bitwise_and(adapt_dark, cv2.bitwise_or(thresh_dark, dark_hsv))
-    dark_clean = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
-    dark_clean = cv2.morphologyEx(dark_clean, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=1)
+    min_r = max(24.0, 0.048 * short)
+    max_r = min(88.0, 0.185 * short)
+    min_panel_area = max(28.0, 0.00008 * h_img * w_img)
+    max_panel_area = 0.0070 * h_img * w_img
 
-    # Plausible ball size limits (relative to frame)
-    min_r = max(8.0, 0.02 * short)
-    max_r = 0.25 * short
-    min_patch_area = max(20.0, 0.00006 * h_img * w_img)
-    max_patch_area = 0.010 * h_img * w_img
+    cnts, _ = cv2.findContours(dark_panels, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    panels = []
+    panel_mask_clean = np.zeros_like(dark_panels)
 
-    cnts, _ = cv2.findContours(dark_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    patches = []  # (px, py, pr, contour, area)
     for c in cnts:
-        if not _is_dark_patch(c, min_patch_area, max_patch_area):
+        area = cv2.contourArea(c)
+        if area < min_panel_area or area > max_panel_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if x <= 2 or y <= 2 or (x + bw) >= w_img - 2 or (y + bh) >= h_img - 2:
+            continue
+        peri = cv2.arcLength(c, True)
+        if peri <= 0:
             continue
         m = cv2.moments(c)
         if m["m00"] <= 0:
             continue
-        # Ring contrast: patch must sit on bright surface, not on more darkness
-        contrast, ring_mean, ring_dark = _patch_ring_stats(gray_s, c)
-        if contrast < 40 or ring_mean < 95 or ring_dark > 0.55:
+        pcx, pcy = float(m["m10"] / m["m00"]), float(m["m01"] / m["m00"])
+        # panels near the previous ball position get relaxed rules (blur, glare, tilt)
+        near_p = prior is not None and math.hypot(pcx - prior[0], pcy - prior[1]) < 1.8 * max(prior[2], 24.0)
+
+        circ = (4.0 * math.pi * area) / (peri * peri)
+        if circ < (0.22 if near_p else 0.30):
             continue
-        px = float(m["m10"] / m["m00"])
-        py = float(m["m01"] / m["m00"])
+        hull_a = cv2.contourArea(cv2.convexHull(c))
+        if hull_a <= 0 or area / hull_a < (0.62 if near_p else 0.70):
+            continue
+        if max(bw, bh) / float(max(1, min(bw, bh))) > (2.4 if near_p else 2.0):
+            continue
+        contrast, ring_g, ring_sat = _panel_ring_contrast(gray_s, sat_s, c)
+        if near_p:
+            if contrast < 20.0 or ring_g < 105.0 or ring_sat > 100.0:
+                continue
+        elif contrast < 30.0 or ring_g < 126.0 or ring_sat > 88.0:
+            continue
         _, pr = cv2.minEnclosingCircle(c)
-        patches.append((px, py, max(float(pr), 4.0), c, float(m["m00"])))
+        panels.append((pcx, pcy, max(float(pr), 4.0), float(area), c))
+        cv2.drawContours(panel_mask_clean, [c], -1, 255, -1)
 
-    if not patches:
-        return None, np.zeros_like(dark_clean)
+    if len(panels) < (1 if prior is not None else 2):
+        return None, panel_mask_clean
 
-    # Tight grouping: patches belong together only if close relative to their own size
-    n = len(patches)
+    n = len(panels)
     parent = list(range(n))
 
     def find(a):
@@ -706,163 +749,94 @@ def detect_football_bright_lab(bgr, hsv, dark_v_max, min_conf, clahe, skin_mask=
 
     for i in range(n):
         for j in range(i + 1, n):
-            dist = math.hypot(patches[i][0] - patches[j][0], patches[i][1] - patches[j][1])
-            if dist <= 5.0 * max(patches[i][2], patches[j][2]) and dist <= 2.0 * max_r:
+            dist = math.hypot(panels[i][0] - panels[j][0], panels[i][1] - panels[j][1])
+            if dist <= 4.2 * max(panels[i][2], panels[j][2]) and dist <= 1.25 * max_r:
                 ra, rb = find(i), find(j)
                 if ra != rb:
                     parent[rb] = ra
 
     groups = {}
     for idx in range(n):
-        groups.setdefault(find(idx), []).append(patches[idx])
+        groups.setdefault(find(idx), []).append(panels[idx])
 
-    best = None
-    best_rank = 0.0
-    best_vis = None
-    best_vis_origin = (0, 0)
+    white_surface = (gray_s > 120) & (sat_s < 92)
+    best, best_rank, best_vis = None, 0.0, panel_mask_clean
 
     for grp in groups.values():
-        if len(grp) > 9:
+        if len(grp) > 8:
             continue
-        patch_pts = [(p[0], p[1]) for p in grp]
-        wsum = sum(p[4] for p in grp)
-        cxg = sum(p[0] * p[4] for p in grp) / wsum
-        cyg = sum(p[1] * p[4] for p in grp) / wsum
-        pts = np.vstack([p[3].reshape(-1, 2) for p in grp]).astype(np.float32)
-        (ecx, ecy), r_cluster = cv2.minEnclosingCircle(pts)
-        max_pr = max(p[2] for p in grp)
-
-        # Realistic ball radius estimate: a ball is a bit bigger than its patch cluster,
-        # and ~2.6x the biggest patch radius.
-        r_est = max(r_cluster * 1.30, max_pr * 2.6, min_r)
-
-        # Radius prior: if this group sits on the previous smoothed circle, trust that
-        # radius much more than the (noisy) patch-based estimate.
-        r_prior = None
-        if prior is not None:
-            pcx, pcy, pr_prev = prior
-            if math.hypot(cxg - pcx, cyg - pcy) < 1.2 * pr_prev and 0.6 <= r_est / max(pr_prev, 1e-3) <= 1.7:
-                r_prior = pr_prev
-                r_est = 0.30 * r_est + 0.70 * pr_prev
-
-        if r_est > max_r * 1.1:
+        xs_p = [p[0] for p in grp]
+        ys_p = [p[1] for p in grp]
+        mpr = float(np.mean([p[2] for p in grp]))
+        span_w = max(xs_p) - min(xs_p) + 2.0 * mpr
+        span_h = max(ys_p) - min(ys_p) + 2.0 * mpr
+        if max(span_w, span_h) / max(1.0, min(span_w, span_h)) > 1.85:
             continue
 
-        hough = _refine_with_hough(gray_h, cxg, cyg, r_est, patch_pts, min_r, max_r, r_prior=r_prior)
-        if hough is not None:
-            cx_c, cy_c, radius = hough
-            hough_ok = True
-        else:
-            if len(grp) < 2:  # a single patch without an outline confirmation is too weak
-                continue
-            cx_c, cy_c, radius = float(ecx), float(ecy), float(r_est)
-            hough_ok = False
+        wsum = sum(p[3] for p in grp)
+        cx_c = sum(p[0] * p[3] for p in grp) / wsum
+        cy_c = sum(p[1] * p[3] for p in grp) / wsum
+        near_g = prior is not None and math.hypot(cx_c - prior[0], cy_c - prior[1]) < 1.6 * max(prior[2], 24.0)
+        if len(grp) < 2 and not near_g:
+            continue  # a single panel is only trusted if it sits where the ball just was
 
-        if not (min_r <= radius <= max_r):
+        all_pts = np.vstack([p[4].reshape(-1, 2) for p in grp]).astype(np.float32)
+        (hcx, hcy), r_hull = cv2.minEnclosingCircle(cv2.convexHull(all_pts))
+        cx_c = 0.55 * cx_c + 0.45 * float(hcx)
+        cy_c = 0.55 * cy_c + 0.45 * float(hcy)
+        max_edge = max(math.hypot(p[0] - cx_c, p[1] - cy_c) + p[2] for p in grp)
+        radius = max(min_r, min(max_r, max(r_hull * 1.18, max_edge * 1.10, mpr * 2.6)))
+        if near_g:
+            # keep the radius close to the last one: panel visibility changes must not resize the circle
+            radius = max(min_r, min(max_r, 0.5 * radius + 0.5 * prior[2]))
+
+        if cx_c - radius < 2 or cy_c - radius < 2 or cx_c + radius > w_img - 2 or cy_c + radius > h_img - 2:
             continue
-        # patches must not be spread outside the circle
-        if any(math.hypot(px - cx_c, py - cy_c) > 1.1 * radius for px, py in patch_pts):
+        x1, y1 = int(round(cx_c - radius)), int(round(cy_c - radius))
+        x2, y2 = int(round(cx_c + radius)), int(round(cy_c + radius))
+        if x2 - x1 < 12 or y2 - y1 < 12:
             continue
 
-        # ---- Ball-body validation inside the circle (cropped for speed) ----
-        x1 = max(0, int(cx_c - radius) - 1)
-        y1 = max(0, int(cy_c - radius) - 1)
-        x2 = min(w_img, int(cx_c + radius) + 2)
-        y2 = min(h_img, int(cy_c + radius) + 2)
-        if x2 - x1 < 6 or y2 - y1 < 6:
-            continue
         circ_mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
         cv2.circle(circ_mask, (int(round(cx_c - x1)), int(round(cy_c - y1))), int(round(radius)), 255, -1)
-        c_area = float(max(1, cv2.countNonZero(circ_mask)))
+        c_px = float(max(1, cv2.countNonZero(circ_mask)))
 
-        dark_crop = dark_clean[y1:y2, x1:x2]
-        dark_in = cv2.bitwise_and(dark_crop, circ_mask)
-        dark_ratio = cv2.countNonZero(dark_in) / c_area
-
-        # white panels: bright + low saturation + not dark
-        bright = (gray_s[y1:y2, x1:x2] > 120) & (hsv[y1:y2, x1:x2, 1] < 90) & (dark_crop == 0)
-        light_in = np.logical_and(bright, circ_mask > 0)
-        light_frac = float(np.count_nonzero(light_in)) / c_area
-
-        if dark_ratio > 0.55 or dark_ratio < 0.03:
-            continue  # big dark blob (clothing) or hardly any patches
-        if light_frac < 0.22:
-            continue  # not enough white ball surface
+        white_frac = float(np.count_nonzero(np.logical_and(white_surface[y1:y2, x1:x2], circ_mask > 0))) / c_px
+        panel_in = cv2.bitwise_and(panel_mask_clean[y1:y2, x1:x2], circ_mask)
+        panel_frac = float(cv2.countNonZero(panel_in)) / c_px
+        if white_frac < (0.22 if near_g else 0.30) or panel_frac < (0.03 if near_g else 0.045) or panel_frac > 0.50:
+            continue
 
         skin_ratio = 0.0
         if skin_mask is not None:
-            skin_in = cv2.bitwise_and(skin_mask[y1:y2, x1:x2], circ_mask)
-            skin_ratio = cv2.countNonZero(skin_in) / c_area
-        skin_factor = 1.0 if skin_ratio < 0.45 else max(0.35, 1.0 - (skin_ratio - 0.45) * 2.0)
+            skin_ratio = cv2.countNonZero(cv2.bitwise_and(skin_mask[y1:y2, x1:x2], circ_mask)) / c_px
+        if skin_ratio > 0.50:
+            continue
+        skin_factor = 1.0 if skin_ratio < 0.22 else max(0.65, 1.0 - (skin_ratio - 0.22) * 1.1)
 
-        # ---- Confidence ----
-        patch_score = min(1.0, len(grp) / 3.0)
-        light_score = min(1.0, light_frac / 0.45)
-        if 0.10 <= dark_ratio <= 0.40:
-            dark_score = 1.0
-        elif dark_ratio < 0.10:
-            dark_score = max(0.0, (dark_ratio - 0.03) / 0.07)
-        else:
-            dark_score = max(0.0, (0.55 - dark_ratio) / 0.15)
-        contrast_score = 1.0  # patches already passed ring-contrast filter
-        hough_score = 1.0 if hough_ok else 0.6
-
-        conf = (
-            0.30 * patch_score
-            + 0.25 * light_score
-            + 0.20 * dark_score
-            + 0.15 * contrast_score
-            + 0.10 * hough_score
-        ) * skin_factor
-        conf = min(1.0, conf)
-        if conf < min_conf:
+        panel_score = min(1.0, len(grp) / 2.5)
+        white_score = min(1.0, white_frac / 0.48)
+        ratio_score = 1.0 if (0.07 <= panel_frac <= 0.40) else 0.70
+        conf = min(1.0, (0.42 * panel_score + 0.38 * white_score + 0.20 * ratio_score) * skin_factor + 0.10)
+        if conf < eff_min_conf:
             continue
 
         rank = conf
-        if prior is not None:
-            pcx, pcy, pr = prior
-            if math.hypot(cx_c - pcx, cy_c - pcy) < 1.5 * pr:
-                rank += 0.10  # prefer continuity with last detection
+        if near_g:
+            rank += 0.30
         if rank > best_rank:
             best_rank = rank
             best = _make_circle_det(cx_c, cy_c, radius, conf, bgr.shape)
-            best_vis = dark_in
-            best_vis_origin = (x1, y1)
+            best_vis = np.zeros_like(panel_mask_clean)
+            best_vis[y1:y2, x1:x2] = panel_in
 
     if best is None:
-        return None, np.zeros_like(dark_clean)
+        return None, panel_mask_clean
+    return best, best_vis
 
-    vis_mask = np.zeros_like(dark_clean)
-    ox, oy = best_vis_origin
-    vis_mask[oy : oy + best_vis.shape[0], ox : ox + best_vis.shape[1]] = best_vis
-    return best, vis_mask
 
-# --------------------------------------------------------------------------- #
-# Object 3: Yellow sticky note detector
-#
-# A sticky note looks different depending on the light: pastel / washed-out
-# (low saturation, very bright, its front face can be almost white), or a bit dim
-# in shadow. It may be tilted or held by fingers. So:
-#
-#  * HSV band is fully tunable ("Note H/S/V Low/High" trackbars); defaults accept
-#    low saturation and a wide V range.
-#  * "Note Pale Fill": near-white pixels that touch real yellow pixels are added
-#    back (the over-exposed face of the note), white walls far away are not.
-#  * Morphology: OPEN removes speckle, a large CLOSE merges highlights / edges.
-#  * Shape check works on the convex HULL and cv2.minAreaRect (tilt does not
-#    matter): area bounds, aspect ratio, rectangularity, solidity, mask fill and a
-#    lenient vertex count (4-10) so fingers / perspective do not reject it.
-#  * NoteStabilizer (below) smooths the 4 corners and holds the note for a few
-#    frames when it is briefly lost, so it stays locked instead of flickering.
-#
-# Return format matches the other detectors:
-#   (label, cx, cy, radius, area, conf, (x, y, bw, bh), cnt)  and a mask.
-# `cnt` is the 4 corner points of the rotated rectangle (drawn as the outline
-# and used as the cut-out mask for the "Detected Object" window).
-# --------------------------------------------------------------------------- #
+# ================= Sticky note (smooth & continuous quad tracking) =================
 def _order_corners(pts, ref=None):
-    """Orders 4 corners around their centroid; if `ref` (previous corners) is given the
-    cyclic order is aligned to it so each corner keeps its identity between frames."""
     pts = np.asarray(pts, dtype=np.float32).reshape(-1, 2)
     c = pts.mean(axis=0)
     order = np.argsort(np.arctan2(pts[:, 1] - c[1], pts[:, 0] - c[0]))
@@ -878,6 +852,21 @@ def _order_corners(pts, ref=None):
             best, best_cost = cand, cost
     return best
 
+
+def _canonical_box(rcx, rcy, rw, rh, angle, prev_size=None):
+    w_s, h_s = float(rw), float(rh)
+    ang = float(angle)
+    if w_s < h_s:
+        w_s, h_s = h_s, w_s
+        ang += 90.0
+    if prev_size is not None and prev_size > 10.0:
+        if abs(w_s - prev_size) > abs(h_s - prev_size) and abs((ang + 90.0) % 180.0 - 90.0) < 20.0:
+            w_s, h_s = h_s, w_s
+            ang += 90.0
+    box = cv2.boxPoints(((float(rcx), float(rcy)), (w_s, h_s), ang)).astype(np.float32)
+    return _order_corners(box)
+
+
 def _make_note_det(corners, conf, shape):
     h_img, w_img = shape[:2]
     box = np.round(corners).astype(np.int32)
@@ -889,14 +878,11 @@ def _make_note_det(corners, conf, shape):
     area = float(cv2.contourArea(box))
     return ("Sticky Note", cx, cy, radius, area, float(conf), (x, y, w, h), box.reshape(-1, 1, 2))
 
-class NoteStabilizer:
-    """
-    Keeps the sticky note locked: smooths the 4 corners (adaptive EMA, so real motion
-    is followed but pixel noise is not), ignores one-frame jumps, and holds the last
-    note for a few frames with decaying confidence when the detector briefly loses it.
-    """
 
-    def __init__(self, alpha=0.30, hold_frames=4, hold_decay=0.92, gate=1.0, reacquire_after=4):
+class NoteStabilizer:
+    """Smooths sticky note corners, center, and scale continuously."""
+
+    def __init__(self, alpha=0.30, hold_frames=12, hold_decay=0.97, gate=1.8, reacquire_after=3):
         self.alpha = alpha
         self.hold_frames = hold_frames
         self.hold_decay = hold_decay
@@ -906,23 +892,48 @@ class NoteStabilizer:
 
     def reset(self):
         self.corners = None
+        self.vel_c = np.zeros(2, dtype=np.float32)
         self.conf = 0.0
         self.miss = 0
         self.outliers = 0
+        self.last_prior = None
+        self.age = 0
+
+    @property
+    def prior(self):
+        if self.corners is not None:
+            c = self.corners.mean(axis=0)
+            r = float(np.mean(np.linalg.norm(self.corners - c, axis=1)))
+            return float(c[0]), float(c[1]), r
+        # keep searching around where the note was for ~0.7 s after the hold ends
+        if self.last_prior is not None and self.age <= 20:
+            return self.last_prior
+        return None
 
     def _held(self, shape):
         self.miss += 1
-        if self.corners is None or self.miss > self.hold_frames:
-            if self.miss > self.hold_frames:
-                self.reset()
+        self.age += 1
+        if self.corners is None:
             return None
-        return _make_note_det(self.corners, self.conf * (self.hold_decay ** self.miss), shape)
+        if self.miss > self.hold_frames:
+            self.last_prior = self.prior
+            self.corners = None
+            self.vel_c[:] = 0.0
+            self.conf = 0.0
+            self.miss = 0
+            self.age = 0
+            return None
+        self.vel_c *= 0.80
+        self.corners = self.corners + self.vel_c
+        return _make_note_det(self.corners, max(0.55, self.conf * (self.hold_decay ** self.miss)), shape)
 
     def _lock(self, corners, conf):
-        self.corners = corners
+        self.corners = corners.astype(np.float32)
+        self.vel_c[:] = 0.0
         self.conf = conf
         self.miss = 0
         self.outliers = 0
+        self.age = 0
 
     def update(self, det, shape):
         if det is None:
@@ -934,11 +945,14 @@ class NoteStabilizer:
             return _make_note_det(new, conf, shape)
 
         old = self.corners
-        size = float(np.mean(np.linalg.norm(old - old.mean(axis=0), axis=1)))
-        dist = float(np.linalg.norm(new.mean(axis=0) - old.mean(axis=0)))
-        new_size = float(np.mean(np.linalg.norm(new - new.mean(axis=0), axis=1)))
+        old_c = old.mean(axis=0)
+        new_c = new.mean(axis=0)
+        size = float(np.mean(np.linalg.norm(old - old_c, axis=1)))
+        new_size = float(np.mean(np.linalg.norm(new - new_c, axis=1)))
+        dist = float(np.linalg.norm(new_c - old_c))
         ratio = new_size / max(size, 1e-3)
-        if dist > self.gate * 2.0 * size or not (0.5 <= ratio <= 2.0):
+
+        if dist > self.gate * 2.5 * max(size, 20.0) or not (0.50 <= ratio <= 1.80):
             self.outliers += 1
             if self.outliers >= self.reacquire_after:
                 self._lock(new, conf)
@@ -947,44 +961,110 @@ class NoteStabilizer:
 
         self.outliers = 0
         self.miss = 0
-        move = min(1.0, dist / max(0.8 * size, 1e-3))
-        gain = self.alpha + (0.7 - self.alpha) * move * move
-        self.corners = old + gain * (new - old)
-        self.conf = 0.5 * self.conf + 0.5 * conf
+        self.age = 0
+
+        rel_move = min(1.0, dist / max(0.55 * size, 16.0))
+        gain = self.alpha + (0.60 - self.alpha) * (rel_move ** 1.2)
+        # corners/size react more gently than the centre -> box does not wobble or snap
+        corner_gain = gain * (0.35 if dist < 0.06 * max(size, 16.0) else 0.60)
+
+        delta_c = new_c - old_c
+        self.vel_c = 0.60 * self.vel_c + 0.40 * (gain * delta_c)
+        smooth_c = old_c + gain * delta_c
+        smooth_rel = (old - old_c) + corner_gain * ((new - new_c) - (old - old_c))
+        self.corners = smooth_c + smooth_rel
+        a = 0.30 if conf > self.conf else 0.10
+        self.conf += a * (max(conf, 0.75) - self.conf)
         return _make_note_det(self.corners, self.conf, shape)
 
-def detect_sticky_note(hsv, h_lo, h_hi, s_lo, s_hi, v_lo, v_hi, skin_mask, pale_fill=True):
-    low = np.array([min(h_lo, h_hi - 1), min(s_lo, s_hi - 1), min(v_lo, v_hi - 1)])
-    high = np.array([max(h_hi, h_lo + 1), max(s_hi, s_lo + 1), max(v_hi, v_lo + 1)])
-    mask = cv2.inRange(hsv, low, high)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+def detect_sticky_note(hsv, h_lo, h_hi, s_lo, s_hi, v_lo, v_hi, skin_mask, pale_fill=True,
+                       bgr=None, prior=None):
+    """Detects a yellow sticky note across glare, low saturation and tilt.
+
+    bgr   : (blurred) colour frame; enables a Lab b-channel path that still sees the yellow cast of a
+            washed-out note.
+    prior : (cx, cy, r) of the currently tracked note; used to prefer it and to reject far-away
+            blobs (corners / background) unless they are very convincing."""
+    # Skin/orange hues (H < ~18) are never part of the note: hands next to the note used to merge into its blob.
+    h_eff = max(int(h_lo), 18)
+    low = np.array([min(h_eff, h_hi - 1), min(s_lo, s_hi - 1), min(v_lo, v_hi - 1)])
+    high = np.array([max(h_hi, h_eff + 1), max(s_hi, s_lo + 1), max(v_hi, v_lo + 1)])
+    not_skin = cv2.bitwise_not(skin_mask)
+    yellow_mask = cv2.inRange(hsv, low, high)
+
+    # Glare path: a blown-out note is V ~ 250, S ~ 10-40, hue still ~25-35.
+    glare_note = cv2.inRange(hsv, np.array([h_eff, 3, 205]), np.array([max(h_hi, h_eff + 1) + 3, 110, 255]))
+    yellow_mask = cv2.bitwise_or(yellow_mask, glare_note)
+
+    if bgr is not None:
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        lum, b_ch = lab[:, :, 0], lab[:, :, 2]
+        b_thr = int(max(134, float(np.median(b_ch)) + 9))
+        hue_ok = cv2.inRange(hsv[:, :, 0], h_eff, min(60, h_hi + 8))
+        lab_y = ((b_ch >= b_thr) & (lum >= 120) & (hsv[:, :, 1] >= max(6, s_lo))).astype(np.uint8) * 255
+        lab_y = cv2.bitwise_and(lab_y, hue_ok)
+        yellow_mask = cv2.bitwise_or(yellow_mask, lab_y)
+    yellow_mask = cv2.bitwise_and(yellow_mask, not_skin)
+
+    yellow_mask = cv2.morphologyEx(yellow_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    mask = yellow_mask.copy()
     h_img0, w_img0 = mask.shape[:2]
 
     if pale_fill:
-        # An over-exposed box face is almost white (very low S, V ~250) so its hue is
-        # meaningless and it falls out of the yellow band, leaving only the yellowish
-        # edges. Add back near-white pixels, but ONLY those close to real yellow pixels,
-        # so white walls / windows far from the box are not pulled in.
-        pale = cv2.inRange(hsv, np.array([0, 0, 240]), np.array([179, 30, 255]))
+        pale = cv2.inRange(
+            hsv,
+            np.array([h_eff, 3, max(150, v_lo + 40)]),
+            np.array([min(46, h_hi + 5), 85, 255]),
+        )
         pale = cv2.morphologyEx(pale, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        near_yellow = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
-        n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(pale, connectivity=8)
-        touching = np.unique(labels[near_yellow > 0])
+        near_yellow = cv2.dilate(yellow_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (27, 27)))
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(pale, connectivity=8)
         pale_keep = np.zeros_like(mask)
-        for lab in touching:
-            # skip background and huge pale regions (white wall / window), keep the box face
-            if lab == 0 or stats[lab, cv2.CC_STAT_AREA] > 0.10 * h_img0 * w_img0:
+        for lab_id in np.unique(labels[near_yellow > 0]):
+            if lab_id == 0 or stats[lab_id, cv2.CC_STAT_AREA] > 0.20 * h_img0 * w_img0:
                 continue
-            pale_keep[labels == lab] = 255
-        mask = cv2.bitwise_or(mask, pale_keep)
+            pale_keep[labels == lab_id] = 255
+        # overhead glare: blown-out white pixels that sit *inside* the yellow region (bridged by a big close)
+        closed = cv2.morphologyEx(yellow_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (41, 41)))
+        glare = cv2.inRange(hsv, np.array([0, 0, 200]), np.array([179, 45, 255]))
+        glare_keep = cv2.bitwise_and(closed, glare)
+        mask = cv2.bitwise_or(mask, cv2.bitwise_or(pale_keep, glare_keep))
+
+        # Fully blown-out note (V ~ 254, S ~ 5, hue meaningless): accept near-white blobs of note size only if
+        # they touch yellow evidence or sit where the note was last seen (rejects lamps / bare wall).
+        white = cv2.inRange(hsv, np.array([0, 0, 238]), np.array([179, 50, 255]))
+        white = cv2.bitwise_and(white, cv2.bitwise_not(skin_mask))
+        white = cv2.morphologyEx(white, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        evidence = cv2.dilate(yellow_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)))
+        n_w, lab_w, st_w, cen_w = cv2.connectedComponentsWithStats(white, connectivity=8)
+        white_keep = np.zeros_like(mask)
+        for i in range(1, n_w):
+            a = st_w[i, cv2.CC_STAT_AREA]
+            if a < 0.002 * h_img0 * w_img0 or a > 0.20 * h_img0 * w_img0:
+                continue
+            bx, by, bw0, bh0 = (st_w[i, cv2.CC_STAT_LEFT], st_w[i, cv2.CC_STAT_TOP],
+                                st_w[i, cv2.CC_STAT_WIDTH], st_w[i, cv2.CC_STAT_HEIGHT])
+            sub = lab_w[by:by + bh0, bx:bx + bw0] == i
+            has_yellow = bool(evidence[by:by + bh0, bx:bx + bw0][sub].any())
+            near_prev = prior is not None and math.hypot(cen_w[i][0] - prior[0], cen_w[i][1] - prior[1]) < 2.0 * max(prior[2], 30.0)
+            if has_yellow or near_prev:
+                white_keep[by:by + bh0, bx:bx + bw0][sub] = 255
+        mask = cv2.bitwise_or(mask, white_keep)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (17, 17)))
 
     h_img, w_img = mask.shape[:2]
+    short = float(min(h_img, w_img))
     frame_area = float(h_img * w_img)
-    min_area = max(600.0, 0.004 * frame_area)
-    max_area = 0.60 * frame_area
+
+    min_side = 0.09 * short
+    max_side = 0.58 * short
+    min_area = 0.008 * frame_area
+    max_area = 0.20 * frame_area
+    margin = 0.05 * short
 
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best = None
@@ -999,55 +1079,83 @@ def detect_sticky_note(hsv, h_lo, h_hi, s_lo, s_hi, v_lo, v_hi, skin_mask, pale_
         if hull_area <= 0:
             continue
         solidity = area / hull_area
-        if solidity < 0.65:
+        if solidity < 0.72:
             continue
 
-        (rcx, rcy), (rw, rh), _ = cv2.minAreaRect(hull)
-        if rw <= 1.0 or rh <= 1.0:
+        (rcx, rcy), (rw, rh), angle = cv2.minAreaRect(hull)
+        if min(rw, rh) < min_side or max(rw, rh) > max_side:
             continue
         aspect = max(rw, rh) / min(rw, rh)
-        if aspect > 6.0:
+        if aspect > 1.80:
             continue
         rect_area = rw * rh
-        rectangularity = hull_area / rect_area  # how well the hull fills its rotated rectangle
-        if rectangularity < 0.55:
+        if rect_area <= 0 or rect_area > max_area * 1.15:
+            continue
+        rectangularity = hull_area / rect_area
+        if rectangularity < 0.70:
+            continue
+
+        near = prior is not None and math.hypot(rcx - prior[0], rcy - prior[1]) < 2.0 * max(prior[2], 30.0)
+
+        # false corner / edge blobs: only accepted if they continue the note we are already tracking
+        bx, by, bw_, bh_ = cv2.boundingRect(c)
+        touches_edge = bx <= 2 or by <= 2 or (bx + bw_) >= w_img - 3 or (by + bh_) >= h_img - 3
+        in_margin = rcx < margin or rcy < margin or rcx > w_img - margin or rcy > h_img - margin
+        if (touches_edge or in_margin) and not near:
             continue
 
         peri = cv2.arcLength(hull, True)
         approx = cv2.approxPolyDP(hull, 0.04 * peri, True)
         n_vert = len(approx)
-        if not (4 <= n_vert <= 10):
+        if not (4 <= n_vert <= 8):
             continue
-        vert_score = 1.0 if n_vert == 4 else (0.85 if n_vert <= 6 else 0.7)
+        vert_score = 1.0 if n_vert == 4 else (0.85 if n_vert == 5 else 0.70)
 
-        box = cv2.boxPoints(((rcx, rcy), (rw, rh), _)).astype(np.int32)
+        box = _canonical_box(rcx, rcy, rw, rh, angle).astype(np.int32)
         x, y, w, h = cv2.boundingRect(box)
         x, y = max(0, x), max(0, y)
         w, h = min(w, w_img - x), min(h, h_img - y)
-        if w <= 1 or h <= 1:
+        if w <= 2 or h <= 2:
             continue
 
-        # How much of the rotated rectangle is really yellow-mask (rejects hollow / ring shapes)
-        roi_mask = mask[y : y + h, x : x + w]
+        roi_mask = mask[y: y + h, x: x + w]
+        roi_yellow = yellow_mask[y: y + h, x: x + w]
+        roi_hsv = hsv[y: y + h, x: x + w]
         poly = np.zeros((h, w), dtype=np.uint8)
         cv2.fillPoly(poly, [box - np.array([[x, y]], dtype=np.int32)], 255)
         poly_px = cv2.countNonZero(poly)
-        fill = (cv2.countNonZero(cv2.bitwise_and(roi_mask, poly)) / float(poly_px)) if poly_px > 0 else 0.0
-        if fill < 0.45:
+        if poly_px <= 0:
             continue
 
-        roi_skin = skin_mask[y : y + h, x : x + w]
-        skin_ratio = (cv2.countNonZero(roi_skin) / float(w * h)) if (w * h) > 0 else 0.0
-        skin_factor = 0.35 if skin_ratio > 0.75 else 1.0
+        fill = cv2.countNonZero(cv2.bitwise_and(roi_mask, poly)) / float(poly_px)
+        yellow_frac = cv2.countNonZero(cv2.bitwise_and(roi_yellow, poly)) / float(poly_px)
+        mean_s = float(cv2.mean(roi_hsv[:, :, 1], mask=poly)[0])
+        if fill < 0.50 or yellow_frac < 0.08 or mean_s < max(2.0, 0.5 * float(s_lo)):
+            continue
 
+        roi_skin = skin_mask[y: y + h, x: x + w]
+        skin_ratio = cv2.countNonZero(cv2.bitwise_and(roi_skin, poly)) / float(poly_px)
+        if skin_ratio > 0.55:
+            continue
+        skin_factor = 1.0 if skin_ratio < 0.28 else max(0.65, 1.0 - (skin_ratio - 0.28) * 1.1)
+
+        square_score = max(0.0, 1.0 - (aspect - 1.0) / 0.80)
+        yellow_score = min(1.0, yellow_frac / 0.45)
         conf = min(
             1.0,
-            0.30 * min(1.0, rectangularity / 0.85)
-            + 0.25 * min(1.0, solidity / 0.90)
-            + 0.25 * min(1.0, fill / 0.85)
-            + 0.20 * vert_score,
-        ) * skin_factor
-        score = area * conf
+            (0.24 * min(1.0, rectangularity / 0.86)
+             + 0.20 * min(1.0, solidity / 0.90)
+             + 0.20 * min(1.0, fill / 0.80)
+             + 0.22 * yellow_score
+             + 0.14 * (0.5 * vert_score + 0.5 * square_score)) * skin_factor + 0.12,
+        )
+        # a blob that is not where the note was must be very convincing
+        need_conf = 0.55 if (near or prior is None) else 0.80
+        if prior is None:
+            need_conf = 0.62
+        if conf < need_conf:
+            continue
+        score = area * conf * (2.0 if near else 1.0)
         if score > best_score:
             best_score = score
             radius = 0.5 * math.hypot(rw, rh)
@@ -1057,28 +1165,23 @@ def detect_sticky_note(hsv, h_lo, h_hi, s_lo, s_hi, v_lo, v_hi, skin_mask, pale_
             )
     return best, mask
 
+
+# ================= UI helpers =================
 def draw_hsv_mask_window(win, active_mask, mode_label):
     gray_mask = np.zeros_like(active_mask, dtype=np.uint8)
     gray_mask[active_mask > 0] = 255
-
     h, w = gray_mask.shape[:2]
     small_w = 320
-    small_h = max(120, int(h * (small_w / float(w))))
-    resized = cv2.resize(gray_mask, (small_w, small_h), interpolation=cv2.INTER_NEAREST)
-    cv2.putText(resized, f"Mask (Grayscale) {mode_label}", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, 255, 1)
+    resized = cv2.resize(gray_mask, (small_w, max(120, int(h * small_w / float(w)))), interpolation=cv2.INTER_NEAREST)
+    cv2.putText(resized, f"Mask {mode_label}", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, 255, 1)
     cv2.imshow(win, resized)
 
+
 def build_object_mask(shape, det):
-    """
-    Filled mask (255 = object) of the detected object only, drawn on a frame-sized canvas:
-      * Football      -> filled circle
-      * Sticky Note   -> filled rotated rectangle
-      * Ping Pong Ball-> filled convex hull of its contour
-    """
     h_img, w_img = shape[:2]
     mask = np.zeros((h_img, w_img), dtype=np.uint8)
     label, cx, cy, radius, _, _, _, cnt = det
-    if label == "Football":
+    if label in ("Football", "Ping Pong Ball"):
         cv2.circle(mask, (int(round(cx)), int(round(cy))), max(1, int(round(radius))), 255, -1)
     elif label == "Sticky Note":
         cv2.fillPoly(mask, [cnt.reshape(-1, 2).astype(np.int32)], 255)
@@ -1086,89 +1189,138 @@ def build_object_mask(shape, det):
         cv2.drawContours(mask, [cv2.convexHull(cnt)], -1, 255, -1)
     return mask
 
-def draw_detected_crop_window(win, raw_frame, det, skin_mask=None):
-    """
-    Shows ONLY the detected object, cut out of the ORIGINAL (unannotated) frame:
-    every pixel outside the object's circle / rectangle / contour is solid black and
-    the object is centred in the window. Shows "No object detected" when nothing is found.
-    """
-    size = CROP_WIN_SIZE
-    canvas = np.zeros((size, size, 3), dtype=np.uint8)  # solid black background
 
-    cutout_ok = False
+def draw_detected_crop_window(win, raw_frame, det, skin_mask=None):
+    size = CROP_WIN_SIZE
+    canvas = np.zeros((size, size, 3), dtype=np.uint8)
+    ok = False
     if det is not None:
         obj_mask = build_object_mask(raw_frame.shape, det)
-        # Mask out fingers: skin-coloured pixels inside a circle / rectangle cut-out are dropped,
-        # unless that would remove most of the object (then the skin test is clearly wrong).
-        if skin_mask is not None and det[0] != "Ping Pong Ball":
-            trimmed = cv2.bitwise_and(obj_mask, cv2.bitwise_not(skin_mask))
-            if cv2.countNonZero(trimmed) >= 0.6 * max(1, cv2.countNonZero(obj_mask)):
-                obj_mask = cv2.morphologyEx(trimmed, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         ys, xs = np.nonzero(obj_mask)
         if xs.size >= 16:
-            x1, x2 = int(xs.min()), int(xs.max()) + 1
-            y1, y2 = int(ys.min()), int(ys.max()) + 1
-            crop = raw_frame[y1:y2, x1:x2]
-            m = obj_mask[y1:y2, x1:x2]
-            crop = cv2.bitwise_and(crop, crop, mask=m)  # background pixels -> black
-
+            x1, x2, y1, y2 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+            crop = cv2.bitwise_and(raw_frame[y1:y2, x1:x2], raw_frame[y1:y2, x1:x2], mask=obj_mask[y1:y2, x1:x2])
             ch, cw = crop.shape[:2]
-            margin = 16
-            scale = (size - 2 * margin) / float(max(cw, ch))
+            scale = (size - 32) / float(max(cw, ch))
             nw, nh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
-            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-            resized = cv2.resize(crop, (nw, nh), interpolation=interp)
+            resized = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
             ox, oy = (size - nw) // 2, (size - nh) // 2
-            canvas[oy : oy + nh, ox : ox + nw] = resized
-            cutout_ok = True
-
-    if not cutout_ok:
+            canvas[oy:oy + nh, ox:ox + nw] = resized
+            ok = True
+    if not ok:
         text = "No object detected"
         (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
         cv2.putText(canvas, text, ((size - tw) // 2, (size + th) // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (180, 180, 180), 1)
     cv2.imshow(win, canvas)
 
+
 def draw_tuner(win, vals):
     panel = np.zeros((330, 480, 3), dtype=np.uint8)
     panel[:] = (28, 28, 28)
     lines = [
-        "HSV & BRIGHT-LAB THRESHOLDS",
+        "HSV & CONTOUR THRESHOLDS",
         f"Ball HSV Low : [{vals['h_lo']}, {vals['s_lo']}, {vals['v_lo']}] | Min Conf: {vals['bconf']:.2f}",
         f"Ball HSV High: [{vals['h_hi']}, 255, 255]",
-        f"FB Patch Thresh: {vals['dv_max']} | Min Conf: {vals['conf']:.2f}",
+        f"FB Dark Thresh: {vals['dv_max']} | Min Conf: {max(SOCCER_MIN_DET_CONF, vals['conf']):.2f}",
         f"Note HSV Low : [{vals['rh_lo']}, {vals['rs_lo']}, {vals['rv_lo']}]",
         f"Note HSV High: [{vals['rh_hi']}, {vals['rs_hi']}, {vals['rv_hi']}] | PaleFill: {vals['rpale']}",
-        f"Move Min Conf: {MIN_MOVE_CONF:.2f} (>65%)",
+        f"Move Min Conf: {MIN_MOVE_CONF:.2f}",
     ]
     for i, text in enumerate(lines):
-        color = (0, 255, 255) if i == 0 else (240, 240, 240)
-        cv2.putText(panel, text, (14, 30 + i * 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 1)
+        cv2.putText(panel, text, (14, 30 + i * 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52,
+                    (0, 255, 255) if i == 0 else (240, 240, 240), 1)
     cv2.imshow(win, panel)
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--camera", type=int, default=None)
-    parser.add_argument("--port", type=str, default=None)
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--mode", type=int, choices=[1, 2, 3], default=1)
-    parser.add_argument("--invert-pan", action="store_true", default=True)
-    parser.add_argument("--invert-tilt", action="store_true", default=True)
-    args, _ = parser.parse_known_args()
 
-    port = None if args.dry_run else find_serial_port(args.port)
-    rig = RigSerialController(port=port, baud=115200)
+def draw_object_center_dot(frame, cx, cy, color):
+    c = (int(round(cx)), int(round(cy)))
+    cv2.circle(frame, c, 7, (0, 0, 0), -1)
+    cv2.circle(frame, c, 5, color, -1)
+    cv2.circle(frame, c, 2, (255, 255, 255), -1)
 
-    cap, cam_idx = open_connected_camera(args.camera)
+
+# ================= Smooth rig control =================
+def soft_deadband(e, db):
+    a = abs(e)
+    return 0.0 if a <= db else math.copysign(a - db, e)
+
+
+def smoothstep(x):
+    """0..1 -> 0..1 with zero slope at both ends (used for ramps so gains never switch abruptly)."""
+    x = max(0.0, min(1.0, float(x)))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def axis_sign(invert):
+    """Single place where an axis direction is decided: -1 when inverted, +1 otherwise."""
+    return -1.0 if invert else 1.0
+
+
+def _outward_speed_cap(pos, desired):
+    """Max speed allowed while moving away from centre.
+
+    Combines (a) a braking envelope v <= sqrt(2 * a_brake * distance_to_HARD_LIMIT), so the rig can always
+    stop before the end of travel using only the allowed deceleration, and (b) a linear fade past SOFT_LIMIT.
+    Moving toward centre is never restricted."""
+    if desired * pos <= 0.0:
+        return MAX_VEL
+    a = abs(pos)
+    room = max(0.0, HARD_LIMIT - a)
+    brake_cap = math.sqrt(2.0 * BRAKE_ACCEL_FRAC * MAX_ACCEL * room)
+    fade = 1.0 if a <= SOFT_LIMIT else max(0.0, (HARD_LIMIT - a) / (HARD_LIMIT - SOFT_LIMIT))
+    return min(MAX_VEL, brake_cap, MAX_VEL * fade)
+
+
+def step_axis(pos, vel, desired, dt, max_vel=MAX_VEL, max_accel=MAX_ACCEL, vel_tau=VEL_TAU):
+    """One axis of the rig: desired velocity -> limited, low-passed, slew-limited velocity -> position.
+
+    Order matters for smoothness:
+1. clamp the desired velocity to speed + travel-limit envelope
+2. first-order low-pass (frame-rate independent time constant)
+3. acceleration (slew) limit
+4. trapezoidal integration of position
+5. hard stop at HARD_LIMIT (velocity zeroed so it does not wind up)"""
+    desired = max(-max_vel, min(max_vel, desired))
+    cap = _outward_speed_cap(pos, desired)
+    desired = max(-cap, min(cap, desired))
+
+    alpha = 1.0 - math.exp(-dt / max(vel_tau, 1e-3))
+    target_v = vel + alpha * (desired - vel)
+    max_dv = max_accel * dt
+    new_vel = vel + max(-max_dv, min(max_dv, target_v - vel))
+    new_vel = max(-max_vel, min(max_vel, new_vel))
+
+    new_pos = pos + 0.5 * (vel + new_vel) * dt
+    if abs(new_pos) >= HARD_LIMIT:
+        new_pos, new_vel = math.copysign(HARD_LIMIT, new_pos), 0.0
+    return new_pos, new_vel
+
+
+def step_rig_smooth(pan, tilt, vp, vt, dvp, dvt, dt,
+                    vel_tau=VEL_TAU, max_vel=MAX_VEL, max_accel=MAX_ACCEL):
+    pan, vp = step_axis(pan, vp, dvp, dt, max_vel, max_accel, vel_tau)
+    tilt, vt = step_axis(tilt, vt, dvt, dt, max_vel, max_accel, vel_tau)
+    return pan, tilt, vp, vt
+
+
+# ================= Main =================
+def run_tracker(camera_arg=CAMERA_INDEX, port_arg=SERIAL_PORT, dry_run=DRY_RUN,
+                start_mode=START_MODE, invert_pan=INVERT_PAN, invert_tilt=INVERT_TILT):
+    port = None if dry_run else find_serial_port(port_arg)
+    rig = RigSerialController(port=port)
+    print("Serial status:", rig.status)
+
+    cap, cam_idx = open_connected_camera(camera_arg)
     if cap is None:
         print("Error: Could not open any camera.")
         rig.close()
-        return 1
+        return
+    cam = CameraStream(cap)
 
     modes = {1: "1: PING PONG BALL", 2: "2: SOCCER BALL", 3: "3: STICKY NOTE"}
+    colors = {"Ping Pong Ball": (0, 140, 255), "Football": (0, 255, 0), "Sticky Note": (0, 215, 255)}
     buttons = []
-    mode = args.mode if args.mode in modes else 1
-    invert_pan = args.invert_pan
-    invert_tilt = args.invert_tilt
+    mode = start_mode if start_mode in modes else 1
 
     def on_mouse(event, x, y, flags, param):
         nonlocal mode
@@ -1177,219 +1329,273 @@ def main():
                 if x1 <= x <= x2 and y1 <= y <= y2:
                     mode = m_id
 
-    win = "Pan-Tilt Object Tracker"
-    tuner = "Threshold Tuner"
-    mask_win = "HSV Mask"
-    crop_win = "Detected Object"
-
+    win, tuner, mask_win, crop_win = "Pan-Tilt Object Tracker", "Threshold Tuner", "HSV Mask", "Detected Object"
     cv2.namedWindow(win)
     cv2.setWindowProperty(win, cv2.WND_PROP_TOPMOST, 1)
     cv2.setMouseCallback(win, on_mouse)
 
     cv2.namedWindow(tuner)
     noop = lambda _: None
-    cv2.createTrackbar("Ball H Low", tuner, BALL_H_LOW, 179, noop)
-    cv2.createTrackbar("Ball H High", tuner, BALL_H_HIGH, 179, noop)
-    cv2.createTrackbar("Ball S Low", tuner, BALL_S_LOW, 255, noop)
-    cv2.createTrackbar("Ball V Low", tuner, BALL_V_LOW, 255, noop)
-    cv2.createTrackbar("Ball MinConf %", tuner, BALL_MIN_CONF, 95, noop)
-    cv2.createTrackbar("FB Dark Thresh", tuner, 145, 230, noop)
-    cv2.createTrackbar("FB MinConf %", tuner, 65, 95, noop)
-    cv2.createTrackbar("Note H Low", tuner, NOTE_H_LOW, 179, noop)
-    cv2.createTrackbar("Note H High", tuner, NOTE_H_HIGH, 179, noop)
-    cv2.createTrackbar("Note S Low", tuner, NOTE_S_LOW, 255, noop)
-    cv2.createTrackbar("Note S High", tuner, NOTE_S_HIGH, 255, noop)
-    cv2.createTrackbar("Note V Low", tuner, NOTE_V_LOW, 255, noop)
-    cv2.createTrackbar("Note V High", tuner, NOTE_V_HIGH, 255, noop)
-    cv2.createTrackbar("Note Pale Fill", tuner, NOTE_PALE_FILL, 1, noop)
+    for name, val, mx in [
+        ("Ball H Low", BALL_H_LOW, 179), ("Ball H High", BALL_H_HIGH, 179),
+        ("Ball S Low", BALL_S_LOW, 255), ("Ball V Low", BALL_V_LOW, 255),
+        ("Ball MinConf %", BALL_MIN_CONF, 95), ("FB Dark Thresh", 170, 230),
+        ("FB MinConf %", int(SOCCER_MIN_DET_CONF * 100), 95), ("Note H Low", NOTE_H_LOW, 179),
+        ("Note H High", NOTE_H_HIGH, 179), ("Note S Low", NOTE_S_LOW, 255),
+        ("Note S High", NOTE_S_HIGH, 255), ("Note V Low", NOTE_V_LOW, 255),
+        ("Note V High", NOTE_V_HIGH, 255), ("Note Pale Fill", NOTE_PALE_FILL, 1),
+    ]:
+        cv2.createTrackbar(name, tuner, val, mx, noop)
 
     cv2.namedWindow(mask_win, cv2.WINDOW_AUTOSIZE)
     cv2.namedWindow(crop_win, cv2.WINDOW_AUTOSIZE)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
 
-    kf = CenterKalman2D(process_noise=14.0, meas_noise=35.0)
+    kf = CenterKalman2D()
     kf.reset_to_center()
-    fb_stab = FootballStabilizer()  # strong smoothing + short hold for the football circle
-    note_stab = NoteStabilizer()    # corner smoothing + short hold for the sticky note
-    ball_conf = BallConfirmer()     # ping pong ball must be seen in 2 consecutive frames
-    prev_mode = mode
+    # max_miss > hold_frames: after the drawn hold ends the last position is still used as a search hint
+    fb_stab = BallStabilizer("Football", 22.0, 95.0, SOCCER_MIN_DET_CONF,
+                             max_miss=20, hold_frames=8, hold_decay=0.96, rad_q=1.2, rad_r=110.0,
+                             pos_q=36.0, pos_r=30.0)
+    ball_stab = BallStabilizer("Ping Pong Ball", 8.0, 120.0, 0.30,
+                               max_miss=14, hold_frames=5, hold_decay=0.95,
+                               rad_q=1.5, rad_r=80.0, max_r_step=4.0, pos_q=40.0, pos_r=26.0)
+    note_stab = NoteStabilizer()
+    ball_conf, det_gate, faces = BallConfirmer(), DetectionGate(), FaceMasker()
 
-    pan = 0.0
-    tilt = 0.0
-    last_err_x = 0.0
-    last_err_y = 0.0
+    def reset_all():
+        nonlocal smooth_cx, smooth_cy, vel_pan_cmd, vel_tilt_cmd, coast_left
+        kf.reset_to_center()
+        fb_stab.reset()
+        ball_stab.reset()
+        note_stab.reset()
+        ball_conf.reset()
+        det_gate.reset()
+        smooth_cx = smooth_cy = None
+        coast_left = 0
+
+    smooth_cx = smooth_cy = None
+    pan = tilt = 0.0
+    vel_pan_cmd = vel_tilt_cmd = 0.0
+    last_err_x = last_err_y = 0.0
+    coast_left = 0
+    acquire = 0.0   # 0 -> 1 ramp of the control gain after a fresh lock
+    prev_mode = mode
     prev_t = time.monotonic()
+    last_seq = -1
+    fps = 0.0
+    frame = None
+    ack = False
+    raw_writer = None
+    mask_writer = None
+    hud_writer = None
 
     rig.send(0.0, 0.0, force=True)
 
     try:
         while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
+            frame, last_seq_new = cam.read(last_seq)
+            if frame is None:
+                if not cam.ok and cam.frame is None:
+                    break
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                continue
+            last_seq = last_seq_new
 
-            if mode != prev_mode:  # mode changed (mouse click or key): start every tracker fresh
+            if mode != prev_mode:
                 prev_mode = mode
-                kf.reset_to_center()
-                fb_stab.reset()
-                note_stab.reset()
-                ball_conf.reset()
+                reset_all()
+                vel_pan_cmd = vel_tilt_cmd = 0.0
 
-            raw_frame = frame.copy()  # untouched original, used by the "Detected Object" window
-
+            raw_frame = frame.copy()
             now = time.monotonic()
             dt = min(max(now - prev_t, 1e-3), 0.1)
             prev_t = now
-            fps = 1.0 / dt
+            fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps else 1.0 / dt
 
             vals = {
-                "h_lo": cv2.getTrackbarPos("Ball H Low", tuner),
-                "h_hi": cv2.getTrackbarPos("Ball H High", tuner),
-                "s_lo": cv2.getTrackbarPos("Ball S Low", tuner),
-                "v_lo": cv2.getTrackbarPos("Ball V Low", tuner),
+                "h_lo": cv2.getTrackbarPos("Ball H Low", tuner), "h_hi": cv2.getTrackbarPos("Ball H High", tuner),
+                "s_lo": cv2.getTrackbarPos("Ball S Low", tuner), "v_lo": cv2.getTrackbarPos("Ball V Low", tuner),
                 "dv_max": cv2.getTrackbarPos("FB Dark Thresh", tuner),
                 "bconf": cv2.getTrackbarPos("Ball MinConf %", tuner) / 100.0,
-                "conf": cv2.getTrackbarPos("FB MinConf %", tuner) / 100.0,
-                "rh_lo": cv2.getTrackbarPos("Note H Low", tuner),
-                "rh_hi": cv2.getTrackbarPos("Note H High", tuner),
-                "rs_lo": cv2.getTrackbarPos("Note S Low", tuner),
-                "rs_hi": cv2.getTrackbarPos("Note S High", tuner),
-                "rv_lo": cv2.getTrackbarPos("Note V Low", tuner),
-                "rv_hi": cv2.getTrackbarPos("Note V High", tuner),
+                "conf": max(SOCCER_MIN_DET_CONF, cv2.getTrackbarPos("FB MinConf %", tuner) / 100.0),
+                "rh_lo": cv2.getTrackbarPos("Note H Low", tuner), "rh_hi": cv2.getTrackbarPos("Note H High", tuner),
+                "rs_lo": cv2.getTrackbarPos("Note S Low", tuner), "rs_hi": cv2.getTrackbarPos("Note S High", tuner),
+                "rv_lo": cv2.getTrackbarPos("Note V Low", tuner), "rv_hi": cv2.getTrackbarPos("Note V High", tuner),
                 "rpale": cv2.getTrackbarPos("Note Pale Fill", tuner),
             }
             draw_tuner(tuner, vals)
 
             h, w, _ = frame.shape
-            hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (11, 11), 0), cv2.COLOR_BGR2HSV)
-            skin_mask = get_skin_mask(hsv)
+            blur_bgr = cv2.GaussianBlur(frame, (13, 13), 0)
+            hsv = cv2.cvtColor(blur_bgr, cv2.COLOR_BGR2HSV)
+            faces.update(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+            skin_mask = get_skin_mask(hsv, faces.boxes)
             empty_mask = np.zeros((h, w), dtype=np.uint8)
 
-            # Strictly one detector per mode -- no combining / comparing objects.
-            ball, fb, note = None, None, None
+            raw_candidate = None  # un-stabilised detection, only shown as a thin outline
+            ball = fb = note = None
             active_mask = empty_mask
             if mode == 1:
-                ball, active_mask = detect_ball(
-                    hsv,
-                    np.array([vals["h_lo"], vals["s_lo"], vals["v_lo"]]),
-                    np.array([vals["h_hi"], 255, 255]),
-                    skin_mask,
-                    min_conf=vals["bconf"],
-                )
+                ball, active_mask = detect_ball(hsv, np.array([vals["h_lo"], vals["s_lo"], vals["v_lo"]]),
+                                                np.array([vals["h_hi"], 255, 255]), skin_mask,
+                                                min_conf=vals["bconf"], prior=ball_stab.prior)
+                raw_candidate = ball
                 ball = ball_conf.update(ball)
+                ball = ball_stab.update(ball, frame.shape, dt=dt)
             elif mode == 2:
-                fb, active_mask = detect_football_bright_lab(
-                    frame, hsv, vals["dv_max"], vals["conf"], clahe,
-                    skin_mask=skin_mask, prior=fb_stab.prior,
-                )
-                fb = fb_stab.update(fb, frame.shape)
+                fb, active_mask = detect_football_bright_lab(frame, hsv, vals["dv_max"], vals["conf"], clahe,
+                                                             skin_mask=skin_mask, prior=fb_stab.prior)
+                raw_candidate = fb
+                fb = fb_stab.update(fb, frame.shape, dt=dt)
             else:
-                note, active_mask = detect_sticky_note(
-                    hsv,
-                    vals["rh_lo"], vals["rh_hi"],
-                    vals["rs_lo"], vals["rs_hi"],
-                    vals["rv_lo"], vals["rv_hi"],
-                    skin_mask,
-                    pale_fill=bool(vals["rpale"]),
-                )
+                note, active_mask = detect_sticky_note(hsv, vals["rh_lo"], vals["rh_hi"], vals["rs_lo"], vals["rs_hi"],
+                                                       vals["rv_lo"], vals["rv_hi"], skin_mask,
+                                                       pale_fill=bool(vals["rpale"]),
+                                                       bgr=blur_bgr, prior=note_stab.prior)
+                raw_candidate = note
                 note = note_stab.update(note, frame.shape)
 
-            target = ball if mode == 1 else (fb if mode == 2 else note)
+            raw_target = ball if mode == 1 else (fb if mode == 2 else note)
+            target = det_gate.update(raw_target)
 
             draw_hsv_mask_window(mask_win, active_mask, modes[mode])
             draw_detected_crop_window(crop_win, raw_frame, target, skin_mask)
 
-            confident_target = target if (target is not None and target[5] > MIN_MOVE_CONF) else None
-
             cx_mid, cy_mid = w * 0.5, h * 0.5
-            track_pt = None
-            kf_vel_pt = None
+            track_pt = kf_vel_pt = None
+            tracking_active = False
+            dx_f = dy_f = vx_f = vy_f = 0.0
+            coast_gain = 1.0
 
-            if confident_target is not None:
+            if target is not None and target[5] > MIN_MOVE_CONF:
+                tracking_active = True
+                coast_left = COAST_FRAMES
+                if smooth_cx is None:
+                    # fresh acquisition after IDLE: restart the filter on the object (no drag from old position)
+                    smooth_cx, smooth_cy = float(target[1]), float(target[2])
+                    kf.reset_to_center()
+                else:
+                    # frame-rate independent smoothing (DET_SMOOTH_ALPHA is defined at 30 FPS)
+                    a_det = 1.0 - (1.0 - DET_SMOOTH_ALPHA) ** (dt * 30.0)
+                    smooth_cx += a_det * (float(target[1]) - smooth_cx)
+                    smooth_cy += a_det * (float(target[2]) - smooth_cy)
                 kf.predict(dt)
-                dx_f, dy_f, vx_f, vy_f = kf.update_from_center(confident_target[1], confident_target[2], w, h)
-                track_pt = (cx_mid + dx_f, cy_mid + dy_f)
-                kf_vel_pt = (track_pt[0] + vx_f * 0.15, track_pt[1] + vy_f * 0.15)
-
-                err_x = dx_f / cx_mid
-                err_y = -dy_f / cy_mid
-                if abs(err_x) < DEADBAND:
-                    err_x = 0.0
-                if abs(err_y) < DEADBAND:
-                    err_y = 0.0
-
-                vx_norm = vx_f / cx_mid
-                vy_norm = -vy_f / cy_mid
-
-                last_err_x = err_x
-                last_err_y = err_y
-
-                vel_pan = max(-MAX_VEL, min(MAX_VEL, KP_PAN * err_x + KV_PAN * vx_norm))
-                vel_tilt = max(-MAX_VEL, min(MAX_VEL, KP_TILT * err_y + KV_TILT * vy_norm))
-                if invert_pan:
-                    vel_pan = -vel_pan
-                if invert_tilt:
-                    vel_tilt = -vel_tilt
-
-                target_pan = max(-1.0, min(1.0, pan + vel_pan * dt))
-                target_tilt = max(-1.0, min(1.0, tilt + vel_tilt * dt))
-
-                pan = pan + SMOOTH_ALPHA * (target_pan - pan)
-                tilt = tilt + SMOOTH_ALPHA * (target_tilt - tilt)
+                dx_f, dy_f, vx_f, vy_f = kf.update_from_center(smooth_cx, smooth_cy, w, h)
+            elif det_gate.locked and coast_left > 0 and kf.initialized:
+                tracking_active = True
+                coast_left -= 1
+                coast_gain = smoothstep(coast_left / float(COAST_FRAMES))  # eases out instead of a linear cut
+                dx_f, dy_f, vx_f, vy_f = kf.predict(dt)
             else:
                 kf.hold_still()
+                if not det_gate.locked:
+                    smooth_cx = smooth_cy = None
 
+            if tracking_active:
+                acquire = min(1.0, acquire + dt / ACQUIRE_RAMP_S)
+                track_pt = (cx_mid + dx_f, cy_mid + dy_f)
+                kf_vel_pt = (track_pt[0] + vx_f * 0.15, track_pt[1] + vy_f * 0.15)
+            else:
+                acquire = 0.0
+
+            desired_vel_pan = desired_vel_tilt = 0.0
+            if tracking_active:
+                # Error convention: err_x > 0 = target right of centre, err_y > 0 = target ABOVE centre
+                # (image y grows downward, hence the minus sign on dy).
+                err_x = soft_deadband(dx_f / cx_mid, DEADBAND)
+                err_y = soft_deadband(-dy_f / cy_mid, DEADBAND)
+                last_err_x, last_err_y = err_x, err_y
+                vx_norm, vy_norm = vx_f / cx_mid, -vy_f / cy_mid
+                ctrl_gain = coast_gain * smoothstep(acquire)
+                desired_vel_pan = ctrl_gain * (KP_PAN * err_x + KV_PAN * vx_norm)
+                desired_vel_tilt = ctrl_gain * (KP_TILT * err_y + KV_TILT * vy_norm)
+                # Direction is applied once, per axis, through axis_sign() (INVERT_* / [I] / [K] toggle it).
+                desired_vel_pan *= axis_sign(invert_pan)
+                desired_vel_tilt *= axis_sign(invert_tilt)
+
+            pan, tilt, vel_pan_cmd, vel_tilt_cmd = step_rig_smooth(
+                pan, tilt, vel_pan_cmd, vel_tilt_cmd, desired_vel_pan, desired_vel_tilt, dt)
             pan, tilt, ack = rig.send(pan, tilt)
 
             cv2.drawMarker(frame, (int(cx_mid), int(cy_mid)), (255, 255, 0), cv2.MARKER_CROSS, 18, 2)
 
-            for det, color in [(ball, (0, 140, 255)), (fb, (0, 255, 0)), (note, (0, 215, 255))]:
-                if det is None:
-                    continue
-                label, cx, cy, radius, _, conf, (x, y, bw, bh), cnt = det
+            # unconfirmed raw candidate: thin grey outline only (so a false blob never looks like a lock)
+            if raw_candidate is not None and target is None:
+                cv2.drawContours(frame, [raw_candidate[7]], -1, (150, 150, 150), 1)
+
+            # only the confirmed, stabilised target is drawn as a real detection
+            if target is not None:
+                label, cx, cy, radius, _, conf, (x, y, bw, bh), cnt = target
+                color = colors.get(label, (0, 255, 0))
                 cv2.drawContours(frame, [cnt], -1, color, 2)
-                if label == "Sticky Note":
-                    cv2.circle(frame, (int(round(cx)), int(round(cy))), 4, color, -1)
-                else:
+                if label != "Sticky Note":
                     cv2.circle(frame, (int(round(cx)), int(round(cy))), int(round(radius)), color, 2)
+                draw_object_center_dot(frame, cx, cy, color)
                 cv2.putText(frame, f"{label} {conf:.2f}", (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
             if track_pt is not None:
                 cv2.line(frame, (int(cx_mid), int(cy_mid)), (int(track_pt[0]), int(track_pt[1])), (255, 0, 255), 2)
                 cv2.circle(frame, (int(track_pt[0]), int(track_pt[1])), 6, (255, 0, 255), -1)
-                if kf_vel_pt is not None:
-                    cv2.arrowedLine(
-                        frame,
-                        (int(track_pt[0]), int(track_pt[1])),
-                        (int(kf_vel_pt[0]), int(kf_vel_pt[1])),
-                        (0, 255, 255),
-                        2,
-                        tipLength=0.35,
-                    )
+                cv2.arrowedLine(frame, (int(track_pt[0]), int(track_pt[1])), (int(kf_vel_pt[0]), int(kf_vel_pt[1])),
+                                (0, 255, 255), 2, tipLength=0.35)
+            for (fx, fy, fw, fh) in faces.boxes:
+                cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (120, 120, 120), 1)
 
             buttons.clear()
             x1 = 10
             for m_id, m_lbl in modes.items():
                 (tw, _), _ = cv2.getTextSize(m_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-                y1 = 10
                 x2 = x1 + tw + 16
-                y2 = 42
-                buttons.append((x1, y1, x2, y2, m_id))
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (40, 160, 40) if mode == m_id else (55, 55, 55), -1)
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (220, 220, 220), 1)
-                cv2.putText(frame, m_lbl, (x1 + 8, y1 + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                buttons.append((x1, 10, x2, 42, m_id))
+                cv2.rectangle(frame, (x1, 10), (x2, 42), (40, 160, 40) if mode == m_id else (55, 55, 55), -1)
+                cv2.rectangle(frame, (x1, 10), (x2, 42), (220, 220, 220), 1)
+                cv2.putText(frame, m_lbl, (x1 + 8, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
                 x1 = x2 + 8
 
-            t_str = f"{target[0]} {target[5]:.2f}" if target else "--"
-            state_str = "KF-TRACK (>65%)" if confident_target is not None else "IDLE (HOLD)"
-            inv_str = f"InvP:{int(invert_pan)} InvT:{int(invert_tilt)}"
+            if target is not None:
+                t_str = f"{target[0]} {target[5]:.2f}"
+            elif det_gate.locked and coast_left > 0:
+                t_str = "COAST"
+            else:
+                t_str = f"SEARCH {det_gate.streak}/{LOCK_FRAMES}" if det_gate.streak else "--"
+            state_str = "TRACK" if (tracking_active and target is not None) else ("COAST" if tracking_active else "IDLE")
             hud = [
-                f"Cam[{cam_idx}] | Mode: {modes[mode]} | {state_str} | {inv_str} | Target: {t_str}",
-                f"KF ErrX:{last_err_x:+.2f} ErrY:{last_err_y:+.2f} | Pan:{pan:+.3f} Tilt:{tilt:+.3f} | {'OK' if ack else 'NO-ACK'} | FPS:{fps:.1f}",
+                f"Cam[{cam_idx}] | {modes[mode]} | {state_str} | InvP:{int(invert_pan)} InvT:{int(invert_tilt)} | Target: {t_str}",
+                f"ErrX:{last_err_x:+.2f} ErrY:{last_err_y:+.2f} | Pan:{pan:+.3f} Tilt:{tilt:+.3f} | {'OK' if ack else 'NO-ACK'} | FPS:{fps:.1f}",
                 "Keys: [1][2][3] Mode | [I] Inv Pan | [K] Inv Tilt | [C] Center | [Q] Quit",
             ]
             for i, line in enumerate(hud):
                 cv2.putText(frame, line, (12, h - 62 + i * 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1)
+
+            if RECORD_VIDEO:
+                if raw_writer is None:
+                    os.makedirs(VIDEO_OUT_DIR, exist_ok=True)
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    rec_fps = VIDEO_FPS if VIDEO_FPS > 0 else max(10.0, fps)
+                    raw_path = os.path.join(VIDEO_OUT_DIR, RAW_VIDEO_NAME)
+                    mask_path = os.path.join(VIDEO_OUT_DIR, MASK_VIDEO_NAME)
+                    hud_path = os.path.join(VIDEO_OUT_DIR, HUD_VIDEO_NAME)
+                    raw_writer = cv2.VideoWriter(raw_path, fourcc, rec_fps, (w, h))
+                    mask_writer = cv2.VideoWriter(mask_path, fourcc, rec_fps, (w, h))
+                    hud_writer = cv2.VideoWriter(hud_path, fourcc, rec_fps, (w, h))
+                    print(
+                        "Recording to:",
+                        VIDEO_OUT_DIR,
+                        "| opened:",
+                        raw_writer.isOpened(),
+                        mask_writer.isOpened(),
+                        hud_writer.isOpened(),
+                    )
+                if raw_writer is not None and raw_writer.isOpened():
+                    raw_writer.write(raw_frame)
+                if mask_writer is not None and mask_writer.isOpened():
+                    mask_bgr = cv2.cvtColor(active_mask, cv2.COLOR_GRAY2BGR)
+                    mask_writer.write(mask_bgr)
+                if hud_writer is not None and hud_writer.isOpened():
+                    hud_writer.write(frame)
 
             cv2.imshow(win, frame)
             key = cv2.waitKey(1) & 0xFF
@@ -1397,27 +1603,27 @@ def main():
                 break
             elif key in (ord("1"), ord("2"), ord("3")):
                 mode = int(chr(key))
-                kf.reset_to_center()
-                fb_stab.reset()
-                note_stab.reset()
-                ball_conf.reset()
+                reset_all()
+                vel_pan_cmd = vel_tilt_cmd = 0.0
             elif key == ord("i"):
                 invert_pan = not invert_pan
             elif key == ord("k"):
                 invert_tilt = not invert_tilt
             elif key == ord("c"):
                 pan = tilt = 0.0
+                vel_pan_cmd = vel_tilt_cmd = 0.0
                 last_err_x = last_err_y = 0.0
-                kf.reset_to_center()
-                fb_stab.reset()
-                note_stab.reset()
-                ball_conf.reset()
+                acquire = 0.0
+                reset_all()
                 rig.send(0.0, 0.0, force=True)
     finally:
-        cap.release()
+        for w_obj in (raw_writer, mask_writer, hud_writer):
+            if w_obj is not None:
+                w_obj.release()
+        cam.release()
         cv2.destroyAllWindows()
         rig.close()
-    return 0
+
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run_tracker()
