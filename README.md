@@ -2,7 +2,9 @@
 
 **Author:** Syeda Mubashshira Yusuff (`M01141910`)
 
-**Repository:** `[https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git](https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git)`
+**Repository:** [https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git](https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git)
+
+**Demonstration Video:** [https://youtu.be/CjPvdAyWUwU?si=DZeuQlyk5572XKek](https://youtu.be/CjPvdAyWUwU?si=DZeuQlyk5572XKek)
 
 A real-time Python vision and closed-loop control system that tracks a selected object with a USB camera mounted on a two-axis pan-tilt mechanism. The software computes the target's offset from the image centre, filters its motion, and transmits bounded velocity commands (`-1.0` to `+1.0`) over USB serial to an Arduino running the unmodified `PanTiltSerial` firmware at `115200` baud. All sensing comes strictly from the rig's camera.
 
