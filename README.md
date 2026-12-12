@@ -1,10 +1,16 @@
 # PDE4446 Vision Control: Pan-Tilt Camera Rig Tracker
 
-**Author:** Syeda Mubashshira Yusuff (`M01141910`)
-
-**Repository:** [https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git](https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git)
-
-**Demonstration Video:** [https://youtu.be/CjPvdAyWUwU?si=DZeuQlyk5572XKek](https://youtu.be/CjPvdAyWUwU?si=DZeuQlyk5572XKek)
+## Module Information
+* **Author:** Syeda Mubashshira Yusuff
+* **MISIS:** M01141910
+* **Course:** MSc Robotics
+* **Module:** Sensing and Motion Control
+* **Module code:** PDE4446
+* **Institution:** Middlesex University Dubai
+* **Software / Libraries:** Python, OpenCV, NumPy, PySerial
+* **Hardware / Firmware:** USB Webcam, Two-Axis Pan-Tilt Rig, Arduino (PanTiltSerial at 115200 baud)
+* **Repository:** https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git
+* **Demonstration Video:** https://youtu.be/CjPvdAyWUwU?si=DZeuQlyk5572XKek
 
 A real-time Python vision and closed-loop control system that tracks a selected object with a USB camera mounted on a two-axis pan-tilt mechanism. The software computes the target's offset from the image centre, filters its motion, and transmits bounded velocity commands (`-1.0` to `+1.0`) over USB serial to an Arduino running the unmodified `PanTiltSerial` firmware at `115200` baud. All sensing comes strictly from the rig's camera.
 
@@ -23,11 +29,9 @@ Each frame flows through the pipeline in `run_tracker()`:
 1. **Threaded Frame Capture (`CameraStream`):** Reads frames on a background thread with `CAP_PROP_BUFFERSIZE = 1` and exposes the latest frame via a sequence counter (`seq`) so the vision loop processes current frames rather than stale buffered ones.
 2. **Preprocessing & Skin/Face Masking (`FaceMasker`, `get_skin_mask`):** Applies a `13×13` Gaussian blur for HSV conversion (`blur_bgr`) while keeping `raw_frame` for display/recording and `gray` for face detection. A Haar cascade (`haarcascade_frontalface_default.xml`, evaluated every `FACE_EVERY_N = 4` frames on a `0.5×` downscaled image) plus HSV skin ranges builds `skin_mask` to reduce false matches on hands or faces.
 3. **Target Detection & Stabilisation:**
-* **Mode 1 (`detect_ball` + `BallConfirmer` + `BallStabilizer`):** Segments colour in HSV, removes `skin_mask`, cleans noise with opening (`5×5`) and closing (`11×11`), checks contour area, circularity, solidity, aspect ratio, fill ratio, saturation/value means, and local skin overlap, then smooths `[cx, cy, r, vx, vy, vr]` with `BallStateKalman6D`.
-* **Mode 2 (`detect_football_bright_lab` + `BallStabilizer`):** Enhances contrast with CLAHE (`clipLimit=2.5`, `8×8` grid), extracts dark panels via adaptive + global thresholding, checks local ring contrast (`_panel_ring_contrast`), clusters nearby panels with Union-Find, and checks white-surface and dark-panel fractions inside the candidate circle.
-* **Mode 3 (`detect_sticky_note` + `NoteStabilizer`):** Combines HSV and LAB (`b*` channel) yellow masks with `pale_fill` glare recovery (preserving pale/glare regions connected to yellow evidence), fits a canonical rotated rectangle (`_canonical_box`), and smooths corners, centre, and scale continuously.
-
-
+   - **Mode 1 (`detect_ball` + `BallConfirmer` + `BallStabilizer`):** Segments colour in HSV, removes `skin_mask`, cleans noise with opening (`5×5`) and closing (`11×11`), checks contour area, circularity, solidity, aspect ratio, fill ratio, saturation/value means, and local skin overlap, then smooths `[cx, cy, r, vx, vy, vr]` with `BallStateKalman6D`.
+   - **Mode 2 (`detect_football_bright_lab` + `BallStabilizer`):** Enhances contrast with CLAHE (`clipLimit=2.5`, `8×8` grid), extracts dark panels via adaptive + global thresholding, checks local ring contrast (`_panel_ring_contrast`), clusters nearby panels with Union-Find, and checks white-surface and dark-panel fractions inside the candidate circle.
+   - **Mode 3 (`detect_sticky_note` + `NoteStabilizer`):** Combines HSV and LAB (`b*` channel) yellow masks with `pale_fill` glare recovery (preserving pale/glare regions connected to yellow evidence), fits a canonical rotated rectangle (`_canonical_box`), and smooths corners, centre, and scale continuously.
 4. **Lock Gating & Offset Kalman Filter (`DetectionGate`, `CenterKalman2D`):** `DetectionGate` requires `LOCK_FRAMES = 2` consistent frames to lock, ignores suspicious jumps unless persistent, and tracks target offset and velocity (`[dx, dy, vx, vy]`) in `CenterKalman2D`. When a target is lost or occluded, the loop coasts for up to `COAST_FRAMES = 10` with a `smoothstep` gain decay before transitioning to `IDLE` / `SEARCH`.
 5. **Smooth Velocity Control (`step_rig_smooth`):** Converts normalised horizontal and vertical errors through a `DEADBAND = 0.04` soft deadband, computes desired velocity using `KP_PAN = KP_TILT = 0.42` and `KV_PAN = KV_TILT = 0.08` (ramped in over `ACQUIRE_RAMP_S = 0.30 s` after lock), filters velocity with time constant `VEL_TAU = 0.10 s`, enforces `MAX_VEL = 0.35` and `MAX_ACCEL = 1.00`, and applies an outward braking cap between `SOFT_LIMIT = 0.75` and `HARD_LIMIT = 0.95`.
 6. **Rate-Limited Serial Output (`RigSerialController`):** A background worker sends `<pan> <tilt>\n` at up to `SERIAL_HZ = 40.0` Hz, clamping values to `[-1.0, 1.0]`, skipping duplicate unchanged coordinates unless refreshing for `OK` tracking, and checking incoming `b"OK"` responses.
@@ -37,10 +41,10 @@ Each frame flows through the pipeline in `run_tracker()`:
 
 ## 2. Design Choices & Justifications
 
-* **Classical Vision + Kalman Filters Instead of Heavy Learned Detectors:** Running HSV/LAB/morphology/contour routines on CPU keeps frame rates around `25–30 FPS` with low loop delay, avoids training data requirements for custom objects, and lets thresholds be tuned live via sliders under changing room lighting.
-* **Why Object C Is a Sticky Note:** Unlike a ball whose 2D outline stays circular from any angle, tilting or rotating a rectangular sticky note changes its apparent aspect ratio, skew, and bounding-box angle. Using `minAreaRect` plus corner-aware smoothing in `NoteStabilizer` tracks its orientation cleanly, while rejecting extreme edge-on slivers to avoid false positives.
-* **Coasting & Smooth Control Instead of Raw Jumps:** Sudden target dropouts or hand occlusions can cause jerky servo motion if commands drop abruptly or chase noisy centroids. `DetectionGate`, `CenterKalman2D` coasting (`10` frames), deadband (`0.04`), velocity damping, slew rate limiting, and `SOFT_LIMIT` / `HARD_LIMIT` braking keep motion steady and prevent hard-stop pinning.
-* **Background Camera & Serial Threads:** Decoupling frame grabbing (`CAP_PROP_BUFFERSIZE = 1`) and `40 Hz` serial writes prevents camera read stalls or serial I/O from blocking vision and control timing.
+- **Classical Vision + Kalman Filters Instead of Heavy Learned Detectors:** Running HSV/LAB/morphology/contour routines on CPU keeps frame rates around `25–30 FPS` with low loop delay, avoids training data requirements for custom objects, and lets thresholds be tuned live via sliders under changing room lighting.
+- **Why Object C Is a Sticky Note:** Unlike a ball whose 2D outline stays circular from any angle, tilting or rotating a rectangular sticky note changes its apparent aspect ratio, skew, and bounding-box angle. Using `minAreaRect` plus corner-aware smoothing in `NoteStabilizer` tracks its orientation cleanly, while rejecting extreme edge-on slivers to avoid false positives.
+- **Coasting & Smooth Control Instead of Raw Jumps:** Sudden target dropouts or hand occlusions can cause jerky servo motion if commands drop abruptly or chase noisy centroids. `DetectionGate`, `CenterKalman2D` coasting (`10` frames), deadband (`0.04`), velocity damping, slew rate limiting, and `SOFT_LIMIT` / `HARD_LIMIT` braking keep motion steady and prevent hard-stop pinning.
+- **Background Camera & Serial Threads:** Decoupling frame grabbing (`CAP_PROP_BUFFERSIZE = 1`) and `40 Hz` serial writes prevents camera read stalls or serial I/O from blocking vision and control timing.
 
 ---
 
@@ -48,13 +52,13 @@ Each frame flows through the pipeline in `run_tracker()`:
 
 ### Requirements
 
-* Python 3.8+ (tested with `opencv-python`, `numpy`, and `pyserial`)
-* USB webcam and (for rig runs) an Arduino running `PanTiltSerial` at `115200` baud
+- Python 3.8+ (tested with `opencv-python`, `numpy`, and `pyserial`)
+- USB webcam and (for rig runs) an Arduino running `PanTiltSerial` at `115200` baud
 
 ### Install & Run
 
 ```bash
-git clone https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git
+git clone [https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git](https://github.com/syedamubashshiray/PDE4446-Vision-Tracker.git)
 cd PDE4446-Vision-Tracker
 pip install opencv-python numpy pyserial
 
@@ -66,12 +70,11 @@ pip install opencv-python numpy pyserial
 
 
 2. Run the tracker:
+
 ```bash
 python tracker.py
 
 ```
-
-
 
 ### Keys & UI Controls
 
@@ -104,3 +107,7 @@ python tracker.py
 
 * **Specular Glare:** Bright overhead lighting creates white highlights on glossy spheres and sticky notes that can lower colour saturation; further exposure/saturation tuning and glare masking help preserve detection.
 * **Fast Hand Motion & Occlusions:** Rapid movements exceeding the gate distance or leaving the frame drop tracking to coast/search before re-locking (`LOCK_FRAMES = 2`); tuning `MAX_VEL`, `MAX_ACCEL`, and lighting improves high-speed responsiveness.
+
+```
+
+```
